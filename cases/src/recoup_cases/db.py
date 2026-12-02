@@ -1,0 +1,36 @@
+"""Database engine, session factory and schema creation for the case store.
+
+Prototype trade-offs: synchronous SQLAlchemy, `metadata.create_all()` on startup
+instead of migrations, and one fixed tenant.
+"""
+
+from functools import lru_cache
+
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from recoup_shared.settings import Settings
+
+# Every table carries tenant_id; the prototype has exactly one tenant.
+TENANT_ID = "tnt_demo"
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+@lru_cache
+def get_engine() -> Engine:
+    """The process-wide engine, created on first use so importing the app needs no database."""
+    return create_engine(Settings().database_url, pool_pre_ping=True)
+
+
+def session_factory(engine: Engine | None = None) -> sessionmaker[Session]:
+    return sessionmaker(engine or get_engine(), expire_on_commit=False)
+
+
+def create_schema(engine: Engine | None = None) -> None:
+    """Create any missing tables. Safe to call on every startup."""
+    from . import models  # noqa: F401  (registers the tables on Base.metadata)
+
+    Base.metadata.create_all(engine or get_engine())
