@@ -1,0 +1,7 @@
+external_id,source,display_name,segment,account_owner_email,stripe_customer_id,open_billing_ticket,ticket_url
+001Nw00000A1,crm,Northwind Analytics,enterprise,dana@example.com,cus_Qx81NwAnLy7ix,false,
+001Bh00000B2,crm,Brightline Health,managed,dana@example.com,cus_Qx81BrHl22kd,true,https://support.example.com/tickets/48311
+001Al00000G7,crm,Acme Labs,managed,dana@example.com,cus_Qx99ZzUnknown,false,
+001Ts00000H8,crm,Tessellate Inc,managed,marco@example.com,,false,
+001Vg00000J9,crm,Vantage Grove,smb,marco@example.com,cus_Qx81VaGr19hh,false,
+001Wr00000K1,crm,Wrenfield Partners,enterprise,marco@example.com,cus_Qx81WrPt27nn,false,

@@ -1,0 +1,2608 @@
+openapi: 3.1.0
+info:
+  title: Recoup Case API
+  version: 1.0.0-draft.1
+  summary: One front door for recovery cases, customer data, policies, audit and webhooks.
+  description: |
+    The Case API owns the case store and is the only service that starts or signals
+    recovery workflows in Temporal. The ops console, the event gateway, the workers and
+    future CRM connectors are all clients of this API.
+
+    ## Status of each operation
+
+    Every operation carries `x-status` and a badge:
+
+    | Status | Meaning |
+    | --- | --- |
+    | `built` | Runs for real against Postgres and Temporal |
+    | `stubbed` | Validates the request, then returns this spec's example response with `X-Stub: true` |
+    | `planned` | Defined here so the design is complete; returns `501 Not Implemented` |
+
+    ## Conventions
+
+    - **Tenancy** comes from the token, never from the path or body.
+    - **IDs** are typed, opaque strings: a prefix plus a UUIDv7 (`cas_`, `cus_`, `act_` ...).
+    - **Money** is integer minor units plus an ISO 4217 currency: `1200000` + `usd` is $12,000.00.
+    - **Time** is RFC 3339 in UTC. Calendar dates are `YYYY-MM-DD`.
+    - **Errors** are RFC 9457 problem details (`application/problem+json`).
+    - **Pagination** is cursor based: `limit` and `cursor` in, `data`, `next_cursor` and `has_more` out.
+    - **Idempotency:** every POST, PUT and PATCH requires an `Idempotency-Key` header. A retry with
+      the same key returns the first response with `Idempotent-Replayed: true`. The same key with a
+      different body returns `409`. Keys are kept for 24 hours per tenant and client.
+    - **Owner scoping:** an account owner sees only their own customers' cases. Anything else
+      returns `404`, so IDs don't leak.
+    - **Versioning:** only additive changes within `/v1`.
+  contact:
+    name: Recoup (prototype)
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: http://localhost:8000
+    description: Local prototype
+
+security:
+  - oauth2: []
+
+tags:
+  - name: Cases
+    description: Recovery cases, their timeline and the actions people take on them.
+  - name: Recommendations
+    description: Advisory AI output. A person or a policy rule always decides.
+  - name: Customers
+    description: Paying accounts, their outside IDs and dated facts.
+  - name: Ingest
+    description: Customer data that skips the gateway (Direct API, CSV, CRM sync), plus matching.
+  - name: Policies
+    description: Versioned recovery policy per segment.
+  - name: Audit
+    description: Who did what, when and why.
+  - name: Metrics
+    description: Recovery outcomes and the ops copilot.
+  - name: Webhooks
+    description: Outbound, signed case events for other systems.
+  - name: Internal
+    description: Used only by the event gateway and the Temporal workers.
+  - name: Platform
+    description: Identity and health.
+
+paths:
+  # ───────────────────────────── Cases ─────────────────────────────
+  /v1/cases:
+    get:
+      operationId: listCases
+      summary: List cases
+      description: Lists cases from the case store. Account owners only see their own customers' cases.
+      tags: [Cases]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [cases:read] }]
+      parameters:
+        - { name: state, in: query, schema: { $ref: '#/components/schemas/CaseState' } }
+        - { name: mode, in: query, schema: { $ref: '#/components/schemas/RecoveryMode' } }
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/CaseKind' } }
+        - { name: segment, in: query, schema: { $ref: '#/components/schemas/Segment' } }
+        - { name: access_stage, in: query, schema: { $ref: '#/components/schemas/AccessStage' } }
+        - name: owner_id
+          in: query
+          description: Account owner's user ID. Use `me` for the caller.
+          schema: { type: string, examples: [me] }
+        - { name: customer_id, in: query, schema: { $ref: '#/components/schemas/CustomerId' } }
+        - name: amount_min
+          in: query
+          description: Minimum amount due, in minor units.
+          schema: { type: integer, minimum: 0 }
+        - name: q
+          in: query
+          description: Free-text search on customer name, invoice ID and case ID.
+          schema: { type: string, maxLength: 200 }
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [-created_at, created_at, -amount_due, amount_due, next_step_at]
+            default: -created_at
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of cases.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Case' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/cases/{case_id}:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    get:
+      operationId: getCase
+      summary: Get a case
+      description: |
+        Returns the case store row plus the live next step from the workflow's `get_status`
+        query. If Temporal can't be reached, the stored `next_step` is returned and
+        `live` is `false`.
+      tags: [Cases]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { query: get_status }
+      security: [{ oauth2: [cases:read] }]
+      responses:
+        '200':
+          description: The case.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaseDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/cases/{case_id}/timeline:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    get:
+      operationId: listCaseTimeline
+      summary: Get a case's timeline
+      tags: [Cases]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [cases:read] }]
+      parameters:
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc], default: asc }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of timeline entries.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/TimelineEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/cases/{case_id}/actions:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    post:
+      operationId: createCaseAction
+      summary: Take an action on a case
+      description: |
+        A person asks the system to do something on one case. The action is stored, audited,
+        then passed to the case's workflow:
+
+        | `type` | Temporal call | Response | Status |
+        | --- | --- | --- | --- |
+        | `start_outreach` | Signal `outreach_started` | `202` | built |
+        | `log_outcome` | Update `log_owner_outcome` | `200`, or `422` if the validator rejects it | built |
+        | `pause`, `resume`, `extend_grace`, `waive` | Update `support_action` | `200`, or `422` | built |
+        | `assign_owner` | Signal `owner_assigned` | `202` | stubbed |
+        | `write_off` | Update `support_action` (scope `cases:write_off`) | `200` | planned |
+
+        The Temporal Update ID is derived from the `Idempotency-Key`, so a retried request
+        never applies an action twice.
+      tags: [Cases]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { signal: [outreach_started, owner_assigned], update: [log_owner_outcome, support_action] }
+      security: [{ oauth2: [cases:act] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActionRequest' }
+            examples:
+              promise_to_pay:
+                summary: Owner logs a promise to pay
+                value:
+                  type: log_outcome
+                  outcome: promise_to_pay
+                  promise_date: '2026-12-09'
+                  reason: CFO confirmed payment by wire next Wednesday.
+              start_outreach:
+                summary: Owner starts outreach
+                value:
+                  type: start_outreach
+                  channel: phone
+                  reason: Strategic account, calling the CFO.
+              support_pause:
+                summary: Support pauses collection
+                value:
+                  type: pause
+                  pause_days: 7
+                  reason: Customer disputes seat count on ticket ZD-48213.
+      responses:
+        '200':
+          description: The Update was applied. Returns the action with the workflow's result.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Action' }
+        '202':
+          description: The signal was sent. The outcome appears on the timeline.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Action' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      operationId: listCaseActions
+      summary: List actions on a case
+      tags: [Cases]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [cases:read] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of actions, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Action' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/actions/{action_id}:
+    parameters:
+      - name: action_id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/ActionId' }
+    get:
+      operationId: getAction
+      summary: Get an action
+      tags: [Cases]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [cases:read] }]
+      responses:
+        '200':
+          description: The action and its result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Action' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/cases/{case_id}/recommendations:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    get:
+      operationId: listCaseRecommendations
+      summary: List AI recommendations for a case
+      description: Advisory only. Each recommendation records the facts snapshot it used.
+      tags: [Recommendations]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [cases:read] }]
+      responses:
+        '200':
+          description: Recommendations, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Recommendation' }
+              examples:
+                stub:
+                  value:
+                    data:
+                      - id: rec_01JF3QB1M4T7XW9Z2C5E8H0K3N
+                        case_id: cas_01JF3Q8Z7K2M4P6R8T0V2X4Z6B
+                        suggestion: { mode: suspended, grace_days: 0, offer_extension: false, route_to: account_owner }
+                        reasons:
+                          - Three late payments in the last 12 months.
+                          - Weekly active seats down 38% over 60 days.
+                          - Strategic segment, so an owner call comes before any access change.
+                        facts_as_of: '2026-12-01T00:00:00Z'
+                        snapshot_hash: sha256:9b1f0c4e
+                        policy_version: '2026-11-28.1'
+                        within_policy_limits: true
+                        decision: null
+                        decided_by: null
+                        decided_at: null
+                        created_at: '2026-12-01T14:03:11Z'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/cases/{case_id}/recommendations/{recommendation_id}/decision:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+      - name: recommendation_id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^rec_[0-9A-Z]{26}$' }
+    post:
+      operationId: decideRecommendation
+      summary: Accept or override a recommendation
+      description: Records the person's decision for the accept/override metrics. Accepting does not act on its own; the person still takes the action.
+      tags: [Recommendations]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [cases:act] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [accepted, overridden] }
+                reason: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: The updated recommendation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Recommendation' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/cases/{case_id}/drafts:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    post:
+      operationId: createCaseDraft
+      summary: Draft an owner email and case summary
+      description: AI-1. The draft is never sent by the system; a person sends it.
+      tags: [Recommendations]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      security: [{ oauth2: [cases:act] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind: { type: string, enum: [owner_email, case_summary], default: owner_email }
+                tone: { type: string, enum: [warm, neutral, firm], default: warm }
+      responses:
+        '201':
+          description: The draft.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kind, body, facts_as_of]
+                properties:
+                  kind: { type: string }
+                  subject: { type: string }
+                  body: { type: string }
+                  facts_as_of: { type: string, format: date-time }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /v1/cases/{case_id}/dispute:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    get:
+      operationId: getCaseDispute
+      summary: Get dispute details (P3)
+      description: DSP-1. Evidence, the provider's response deadline and the outcome, from the dispute child workflow.
+      tags: [Cases]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      x-temporal: { query: get_dispute_status }
+      security: [{ oauth2: [cases:read] }]
+      responses:
+        '200':
+          description: The dispute.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Dispute' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  # ─────────────────────────── Customers ───────────────────────────
+  /v1/customers:
+    get:
+      operationId: listCustomers
+      summary: List customers
+      tags: [Customers]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [customers:read] }]
+      parameters:
+        - name: q
+          in: query
+          description: Search on display name and external IDs.
+          schema: { type: string, maxLength: 200 }
+        - { name: segment, in: query, schema: { $ref: '#/components/schemas/Segment' } }
+        - { name: account_owner_id, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/CustomerStatus' } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of customers.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Customer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/customers/{customer_id}:
+    parameters:
+      - $ref: '#/components/parameters/CustomerIdPath'
+    get:
+      operationId: getCustomer
+      summary: Get a customer
+      description: The customer with identities, the latest fact of each type and open cases. A merged customer is returned with `merged_into_id` set, so the console can follow it.
+      tags: [Customers]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [customers:read] }]
+      responses:
+        '200':
+          description: The customer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CustomerDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateCustomer
+      summary: Change a customer's segment or owner
+      description: Open cases get a `context_changed` signal. Their pinned policy version does not change.
+      tags: [Customers]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      x-temporal: { signal: [context_changed] }
+      security: [{ oauth2: [customers:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                display_name: { type: string, maxLength: 200 }
+                segment: { $ref: '#/components/schemas/Segment' }
+                account_owner_id: { type: [string, 'null'] }
+      responses:
+        '200':
+          description: The updated customer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/customers/{customer_id}/facts:
+    parameters:
+      - $ref: '#/components/parameters/CustomerIdPath'
+    get:
+      operationId: listCustomerFacts
+      summary: List a customer's facts
+      description: Append-only history. Use `as_of` to see what the system knew at a point in time.
+      tags: [Customers]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [customers:read] }]
+      parameters:
+        - { name: fact_type, in: query, schema: { $ref: '#/components/schemas/FactType' } }
+        - name: as_of
+          in: query
+          description: Only facts with `as_of` at or before this time.
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of facts, newest `as_of` first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Fact' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/customers/{customer_id}/merge:
+    parameters:
+      - $ref: '#/components/parameters/CustomerIdPath'
+    post:
+      operationId: mergeCustomer
+      summary: Merge a duplicate into this customer
+      description: CD-9. Repoints identities and cases from `source_customer_id` to this customer, and keeps the old row with `merged_into_id`.
+      tags: [Customers]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      security: [{ oauth2: [customers:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_customer_id, reason]
+              properties:
+                source_customer_id: { $ref: '#/components/schemas/CustomerId' }
+                reason: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: The surviving customer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CustomerDetail' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  # ───────────────────────────── Ingest ─────────────────────────────
+  /v1/ingest/customers:
+    post:
+      operationId: ingestCustomers
+      summary: Upsert customers
+      description: Upserts on (`source`, `external_id`). Each record's external ID also becomes an identity.
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [records]
+              properties:
+                source: { $ref: '#/components/schemas/Source' }
+                records:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: { $ref: '#/components/schemas/IngestCustomer' }
+      responses:
+        '200':
+          description: The batch result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/ingest/identities:
+    post:
+      operationId: ingestIdentities
+      summary: Upsert outside IDs
+      description: Each record names a customer by `customer_id` or by an identity it already has. Records that resolve to no one go to the unmatched queue.
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [records]
+              properties:
+                records:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: { $ref: '#/components/schemas/IngestIdentity' }
+      responses:
+        '200':
+          description: The batch result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/ingest/facts:
+    post:
+      operationId: ingestFacts
+      summary: Append dated facts
+      description: Append-only. Unique on (`source`, `source_ref`), so replays don't duplicate. Support facts carry a category, date and ticket link only, never ticket text.
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [records]
+              properties:
+                records:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: { $ref: '#/components/schemas/IngestFact' }
+      responses:
+        '200':
+          description: The batch result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/ingest/csv:
+    post:
+      operationId: uploadCsv
+      summary: Upload a roster CSV
+      description: |
+        Starts an `ImportWorkflow`. With `dry_run` (the default) nothing is saved: the batch
+        reports match rate and row errors, and a person commits it. Prototype columns:
+        `external_id, source, display_name, segment, account_owner_email, stripe_customer_id,
+        open_billing_ticket, ticket_url`.
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { start: ImportWorkflow }
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, contentMediaType: text/csv }
+                dry_run: { type: boolean, default: true }
+      responses:
+        '202':
+          description: The batch was created. Poll it for the dry-run report.
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413':
+          description: File larger than 20 MB.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/ingest/batches:
+    get:
+      operationId: listBatches
+      summary: List ingest batches
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [ingest:read] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/BatchStatus' } }
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/BatchKind' } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of batches, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Batch' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/ingest/batches/{batch_id}:
+    parameters:
+      - $ref: '#/components/parameters/BatchIdPath'
+    get:
+      operationId: getBatch
+      summary: Get a batch and its dry-run report
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [ingest:read] }]
+      responses:
+        '200':
+          description: The batch.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/ingest/batches/{batch_id}/commit:
+    parameters:
+      - $ref: '#/components/parameters/BatchIdPath'
+    post:
+      operationId: commitBatch
+      summary: Save a dry-run batch
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { signal: [commit] }
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Commit started.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/ingest/batches/{batch_id}/rollback:
+    parameters:
+      - $ref: '#/components/parameters/BatchIdPath'
+    post:
+      operationId: rollbackBatch
+      summary: Remove everything a batch loaded
+      tags: [Ingest]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      x-temporal: { start: RollbackWorkflow }
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Rollback started.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /v1/unmatched:
+    get:
+      operationId: listUnmatched
+      summary: List the unmatched queue
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [ingest:read] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/UnmatchedStatus' }
+        - { name: source, in: query, schema: { $ref: '#/components/schemas/Source' } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of unmatched records, oldest open first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/UnmatchedRecord' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/unmatched/{unmatched_id}/link:
+    parameters:
+      - $ref: '#/components/parameters/UnmatchedIdPath'
+    post:
+      operationId: linkUnmatched
+      summary: Link an unmatched record to a customer
+      description: Saves a `manual` identity and replays the record. If it belongs to an open case under a provisional customer, the case moves to this customer and its workflow gets a `context_changed` signal.
+      tags: [Ingest]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { signal: [context_changed] }
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customer_id]
+              properties:
+                customer_id: { $ref: '#/components/schemas/CustomerId' }
+                reason: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: The resolved record.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UnmatchedRecord' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/unmatched/{unmatched_id}/ignore:
+    parameters:
+      - $ref: '#/components/parameters/UnmatchedIdPath'
+    post:
+      operationId: ignoreUnmatched
+      summary: Close an unmatched record without linking it
+      tags: [Ingest]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [ingest:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: The closed record.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UnmatchedRecord' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/mapping-rules:
+    get:
+      operationId: listMappingRules
+      summary: List mapping rules
+      description: Where to find the join key per source, tried in `priority` order.
+      tags: [Ingest]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [ingest:read] }]
+      responses:
+        '200':
+          description: All rules.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MappingRule' }
+              examples:
+                stub:
+                  value:
+                    data:
+                      - id: mpr_01JF3Q1B2C3D4E5F6G7H8J9K0M
+                        source: stripe
+                        field_path: metadata.crm_account_id
+                        id_type: account
+                        priority: 10
+                        active: true
+                      - id: mpr_01JF3Q1B2C3D4E5F6G7H8J9K0N
+                        source: stripe
+                        field_path: email_domain
+                        id_type: email_domain
+                        priority: 90
+                        active: true
+    post:
+      operationId: createMappingRule
+      summary: Add a mapping rule
+      tags: [Ingest]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      security: [{ oauth2: [ingest:admin] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MappingRuleInput' }
+      responses:
+        '201':
+          description: The new rule.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MappingRule' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  # ─────────────────────────── Policies ───────────────────────────
+  /v1/policies:
+    get:
+      operationId: listPolicies
+      summary: List policy versions
+      tags: [Policies]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [policies:read] }]
+      responses:
+        '200':
+          description: All versions, newest first. Exactly one is `live`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/PolicySummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      operationId: createPolicyDraft
+      summary: Save a draft policy version
+      tags: [Policies]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [policies:write] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [based_on, segments]
+              properties:
+                based_on: { type: string, description: Version this draft starts from. }
+                notes: { type: string, maxLength: 2000 }
+                segments:
+                  type: object
+                  propertyNames: { $ref: '#/components/schemas/Segment' }
+                  additionalProperties: { $ref: '#/components/schemas/SegmentPolicy' }
+      responses:
+        '201':
+          description: The draft.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/policies/{version}:
+    parameters:
+      - $ref: '#/components/parameters/PolicyVersionPath'
+    get:
+      operationId: getPolicy
+      summary: Get a policy version
+      tags: [Policies]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [policies:read] }]
+      responses:
+        '200':
+          description: The policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/policies/{version}/publish:
+    parameters:
+      - $ref: '#/components/parameters/PolicyVersionPath'
+    post:
+      operationId: publishPolicy
+      summary: Make a reviewed draft live
+      description: New cases pin the new version. Running cases keep theirs.
+      tags: [Policies]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      security: [{ oauth2: [policies:publish] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The published policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /v1/policies/evaluate:
+    post:
+      operationId: evaluatePolicy
+      summary: See what a policy picks for a customer
+      description: Runs the pure policy function. Nothing is saved and no workflow is touched.
+      tags: [Policies]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [policies:read] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customer_id, amount_due, currency]
+              properties:
+                customer_id: { $ref: '#/components/schemas/CustomerId' }
+                policy_version: { type: string, description: Defaults to the live version. }
+                kind: { $ref: '#/components/schemas/CaseKind' }
+                amount_due: { type: integer, minimum: 0 }
+                currency: { $ref: '#/components/schemas/Currency' }
+      responses:
+        '200':
+          description: The decision and why.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyDecision' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  # ───────────────────────── Audit and metrics ─────────────────────────
+  /v1/audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: List audit events
+      tags: [Audit]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [audit:read] }]
+      parameters:
+        - { name: case_id, in: query, schema: { $ref: '#/components/schemas/CaseId' } }
+        - { name: customer_id, in: query, schema: { $ref: '#/components/schemas/CustomerId' } }
+        - { name: actor_id, in: query, schema: { type: string } }
+        - { name: action, in: query, schema: { type: string, examples: [case.action.log_outcome] } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of audit events, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AuditEvent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/metrics/recovery:
+    get:
+      operationId: getRecoveryMetrics
+      summary: Recovery outcomes, treatment vs holdout
+      tags: [Metrics]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [metrics:read] }]
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+        - { name: segment, in: query, schema: { $ref: '#/components/schemas/Segment' } }
+        - name: group_by
+          in: query
+          schema: { type: string, enum: [segment, week, month], default: segment }
+      responses:
+        '200':
+          description: Metrics per group.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryMetrics' }
+              examples:
+                stub:
+                  value:
+                    from: '2026-11-01'
+                    to: '2026-11-30'
+                    currency: usd
+                    groups:
+                      - key: self_serve
+                        treatment: { cases: 412, recovered: 301, recovery_rate: 0.731, recovered_amount: 2489100 }
+                        holdout: { cases: 46, recovered: 30, recovery_rate: 0.652, recovered_amount: 241200 }
+                        lift_pts: 7.9
+                      - key: enterprise
+                        treatment: { cases: 9, recovered: 8, recovery_rate: 0.889, recovered_amount: 9650000 }
+                        holdout: null
+                        lift_pts: null
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/copilot/questions:
+    post:
+      operationId: askCopilot
+      summary: Ask the ops copilot
+      description: AI-5. The model picks read-only queries; the numbers come from those queries, under the caller's own scopes.
+      tags: [Metrics]
+      x-status: planned
+      x-badges: [{ name: Planned, color: grey }]
+      security: [{ oauth2: [metrics:read] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: { type: string, maxLength: 500, examples: ['What is our recovery rate this month?'] }
+      responses:
+        '200':
+          description: The answer and the queries behind it.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [answer, queries]
+                properties:
+                  answer: { type: string }
+                  queries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        operation_id: { type: string }
+                        params: { type: object }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  # ─────────────────────────── Webhooks ───────────────────────────
+  /v1/webhook-subscriptions:
+    get:
+      operationId: listWebhookSubscriptions
+      summary: List webhook subscriptions
+      tags: [Webhooks]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [webhooks:manage] }]
+      responses:
+        '200':
+          description: All subscriptions. Secrets are never returned here.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/WebhookSubscription' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      operationId: createWebhookSubscription
+      summary: Register a webhook endpoint
+      tags: [Webhooks]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [webhooks:manage] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, events]
+              properties:
+                url: { type: string, format: uri, examples: ['https://crm.example.com/hooks/recovery'] }
+                events:
+                  type: array
+                  minItems: 1
+                  uniqueItems: true
+                  items: { $ref: '#/components/schemas/WebhookEventType' }
+                description: { type: string, maxLength: 200 }
+      responses:
+        '201':
+          description: The subscription, with its signing secret. The secret is shown only once.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/WebhookSubscription'
+                  - type: object
+                    required: [secret]
+                    properties:
+                      secret: { type: string, examples: [whsec_5f2b8c1e9a7d4036b1e0c2f4a6d8e0b2] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/webhook-subscriptions/{subscription_id}:
+    parameters:
+      - $ref: '#/components/parameters/SubscriptionIdPath'
+    delete:
+      operationId: deleteWebhookSubscription
+      summary: Remove a webhook subscription
+      tags: [Webhooks]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [webhooks:manage] }]
+      responses:
+        '204': { description: Removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webhook-subscriptions/{subscription_id}/deliveries:
+    parameters:
+      - $ref: '#/components/parameters/SubscriptionIdPath'
+    get:
+      operationId: listWebhookDeliveries
+      summary: List delivery attempts
+      tags: [Webhooks]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [webhooks:manage] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/DeliveryStatus' }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of deliveries, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/WebhookDelivery' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webhook-subscriptions/{subscription_id}/test:
+    parameters:
+      - $ref: '#/components/parameters/SubscriptionIdPath'
+    post:
+      operationId: testWebhookSubscription
+      summary: Send a signed ping
+      tags: [Webhooks]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { start: DeliverWebhookWorkflow }
+      security: [{ oauth2: [webhooks:manage] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: The ping was queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookDelivery' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webhook-deliveries/{delivery_id}/redeliver:
+    parameters:
+      - name: delivery_id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^whd_[0-9A-Z]{26}$' }
+    post:
+      operationId: redeliverWebhook
+      summary: Retry a failed delivery
+      tags: [Webhooks]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      x-temporal: { start: DeliverWebhookWorkflow }
+      security: [{ oauth2: [webhooks:manage] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: A new delivery attempt was queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookDelivery' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────── Internal ───────────────────────────
+  /v1/internal/events:
+    post:
+      operationId: ingestProviderEvent
+      summary: Gateway ingest of a verified, normalized event
+      description: |
+        Matches the customer (exact identity, then mapping rules, else a provisional customer
+        and an unmatched record), upserts the case on (`provider`, `invoice_id`) and calls
+        signal-with-start on workflow ID `recovery-{provider}-{invoice_id}`. A new case starts
+        as `pending_start`. The `Idempotency-Key` is the provider's event ID. If the start fails
+        the API returns `503` so the provider retries delivery.
+      tags: [Internal]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      x-temporal: { signal_with_start: PaymentRecoveryWorkflow }
+      security: [{ oauth2: [internal:events] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DomainEvent' }
+      responses:
+        '200':
+          description: Event applied to an existing case.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventResult' }
+        '201':
+          description: A new case was opened.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/internal/cases/{case_id}/state:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    put:
+      operationId: writeCaseState
+      summary: Workflow writes a state change
+      description: Called from a workflow activity. `expected_version` must match the stored version, or the write is rejected with `409`. Also appends the timeline entry and emits webhook events.
+      tags: [Internal]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [internal:state] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaseStateWrite' }
+      responses:
+        '200':
+          description: The case after the write.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Case' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/internal/customers/{customer_id}/snapshot:
+    parameters:
+      - $ref: '#/components/parameters/CustomerIdPath'
+    get:
+      operationId: getCustomerSnapshot
+      summary: Customer context for the workflow
+      description: Segment, owner, value and the latest fact of each type as of now (or `as_of`), with a hash the recommendation can record.
+      tags: [Internal]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [internal:state] }]
+      parameters:
+        - { name: as_of, in: query, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: The snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CustomerSnapshot' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/internal/cases/{case_id}/recommendations:
+    parameters:
+      - $ref: '#/components/parameters/CaseIdPath'
+    post:
+      operationId: storeRecommendation
+      summary: AI activity stores a recommendation
+      tags: [Internal]
+      x-status: stubbed
+      x-badges: [{ name: Stubbed, color: orange }]
+      security: [{ oauth2: [internal:state] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecommendationInput' }
+      responses:
+        '201':
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Recommendation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────── Platform ───────────────────────────
+  /v1/me:
+    get:
+      operationId: getMe
+      summary: Who am I
+      description: The caller's identity, role and scopes, so the console can hide what they can't do.
+      tags: [Platform]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      responses:
+        '200':
+          description: The caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Health check
+      tags: [Platform]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: []
+      responses:
+        '200':
+          description: Healthy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+        '503':
+          description: A dependency is down.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+
+# ───────────────────────── Outbound webhooks ─────────────────────────
+webhooks:
+  caseEvent:
+    post:
+      operationId: receiveCaseEvent
+      summary: A case event sent to a subscriber
+      description: |
+        Sent as a signed POST to each subscribed URL. Verify `Webhook-Signature`
+        (`t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>" with the subscription secret>`),
+        reject timestamps older than 5 minutes, and deduplicate on `id`. Respond `2xx` within
+        10 seconds. Failed deliveries are retried with backoff for 24 hours.
+      tags: [Webhooks]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: []
+      parameters:
+        - name: Webhook-Signature
+          in: header
+          required: true
+          schema: { type: string, examples: ['t=1764684000,v1=5d41402abc4b2a76b9719d911017c592'] }
+        - name: Webhook-Id
+          in: header
+          required: true
+          schema: { $ref: '#/components/schemas/WebhookEventId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '2XX': { description: Received. }
+
+components:
+  securitySchemes:
+    oauth2:
+      type: oauth2
+      description: |
+        People sign in with SSO (authorization code); services use client credentials.
+        **Prototype:** the API also accepts signed dev tokens for four personas
+        (`owner`, `support`, `finance`, `admin`) from `POST /dev/token`, which is not part of this contract.
+      flows:
+        authorizationCode:
+          authorizationUrl: http://localhost:8000/oauth/authorize
+          tokenUrl: http://localhost:8000/oauth/token
+          scopes: &scopes
+            cases:read: Read cases, timelines, actions and recommendations
+            cases:act: Take owner and support actions on cases
+            cases:write_off: Write off a case balance
+            customers:read: Read customers and facts
+            customers:write: Change or merge customers
+            ingest:read: Read batches, the unmatched queue and mapping rules
+            ingest:write: Load customer data and resolve unmatched records
+            ingest:admin: Change mapping rules
+            policies:read: Read and evaluate policies
+            policies:write: Save draft policies
+            policies:publish: Make a policy version live
+            audit:read: Read the audit log
+            metrics:read: Read recovery metrics and use the copilot
+            webhooks:manage: Manage webhook subscriptions
+            internal:events: Event gateway ingest
+            internal:state: Workflow write-backs and context reads
+        clientCredentials:
+          tokenUrl: http://localhost:8000/oauth/token
+          scopes: *scopes
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      description: Page size.
+      schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+    Cursor:
+      name: cursor
+      in: query
+      description: The `next_cursor` from the previous page.
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique per logical request, 8 to 255 characters. A UUID is fine.
+      schema: { type: string, minLength: 8, maxLength: 255, examples: [6f1d8a52-3c1e-4b6e-9a8f-2d7c5e4b1a90] }
+    CaseIdPath:
+      name: case_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/CaseId' }
+    CustomerIdPath:
+      name: customer_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/CustomerId' }
+    BatchIdPath:
+      name: batch_id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^bat_[0-9A-Z]{26}$' }
+    UnmatchedIdPath:
+      name: unmatched_id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^unm_[0-9A-Z]{26}$' }
+    SubscriptionIdPath:
+      name: subscription_id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^whs_[0-9A-Z]{26}$' }
+    PolicyVersionPath:
+      name: version
+      in: path
+      required: true
+      schema: { type: string, examples: ['2026-11-28.1'] }
+
+  headers:
+    IdempotentReplayed:
+      description: '`true` when this response is a replay of an earlier request with the same key.'
+      schema: { type: boolean }
+
+  responses:
+    BadRequest:
+      description: The request is malformed.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: No valid token.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: The token lacks the scope for this operation.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Not found, or not visible to the caller.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: Stale version, an idempotency key reused with a different body, or an action not allowed in the case's current state.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            invalid_state:
+              value:
+                type: https://recoup.example/errors/action-not-allowed
+                title: Action not allowed in the current state
+                status: 409
+                detail: Case cas_01JF3Q8Z7K2M4P6R8T0V2X4Z6B is resolved (recovered); no further actions are accepted.
+                code: action_not_allowed
+                request_id: req_01JF3QF0A1B2C3D4E5F6G7H8J9
+    Unprocessable:
+      description: Validation failed, including a workflow Update validator's rejection.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            promise_too_far:
+              value:
+                type: https://recoup.example/errors/validation
+                title: Validation failed
+                status: 422
+                detail: The promise date is past the policy limit.
+                code: promise_date_beyond_limit
+                errors:
+                  - field: promise_date
+                    code: max_days_exceeded
+                    message: Policy 2026-11-28.1 allows at most 14 days for the enterprise segment.
+                request_id: req_01JF3QF0A1B2C3D4E5F6G7H8JA
+    NotImplemented:
+      description: Planned; defined in the contract but not built yet.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: Temporal or the database is unavailable. Safe to retry with the same Idempotency-Key.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    # ── Shared ──
+    Problem:
+      type: object
+      description: RFC 9457 problem details.
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code:
+          type: string
+          description: Stable, machine-readable error code.
+          examples: [validation_failed, not_found, scope_missing, idempotency_key_reused, version_conflict, action_not_allowed, not_implemented]
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, code, message]
+            properties:
+              field: { type: string }
+              code: { type: string }
+              message: { type: string }
+        request_id: { type: string }
+    Page:
+      type: object
+      required: [next_cursor, has_more]
+      properties:
+        next_cursor: { type: [string, 'null'] }
+        has_more: { type: boolean }
+    Currency:
+      type: string
+      pattern: '^[a-z]{3}$'
+      description: ISO 4217, lower case.
+      examples: [usd]
+    Actor:
+      type: object
+      required: [type, id]
+      properties:
+        type: { type: string, enum: [user, service, workflow, policy] }
+        id: { type: string, examples: [usr_owner_dana] }
+        display_name: { type: string }
+    Segment:
+      type: string
+      enum: [self_serve, managed, enterprise]
+    Source:
+      type: string
+      enum: [stripe, zendesk, crm, product, csv, api]
+
+    # ── IDs ──
+    CaseId: { type: string, pattern: '^cas_[0-9A-Z]{26}$', examples: [cas_01JF3Q8Z7K2M4P6R8T0V2X4Z6B] }
+    CustomerId: { type: string, pattern: '^cus_[0-9A-Z]{26}$', examples: [cus_01JF2A7M3N5P7Q9R1S3T5V7W9X] }
+    ActionId: { type: string, pattern: '^act_[0-9A-Z]{26}$', examples: [act_01JF3QD4E6G8J0K2M4N6P8R0S2] }
+    WebhookEventId: { type: string, pattern: '^evt_[0-9A-Z]{26}$', examples: [evt_01JF3QH2K4M6N8P0R2S4T6V8W0] }
+
+    # ── Cases ──
+    CaseKind:
+      type: string
+      description: '`failed_payment` is P1 (self-serve cards), `overdue_invoice` is P2 (invoiced accounts), `dispute` is P3 (chargebacks).'
+      enum: [failed_payment, overdue_invoice, dispute]
+    CaseState:
+      type: string
+      enum: [pending_start, active, resolved]
+    RecoveryMode:
+      type: string
+      enum: [delegated, managed, suspended]
+    SuspensionReason:
+      type: string
+      enum: [owner_outreach, promise_to_pay, dispute, support_pause]
+    AccessStage:
+      type: string
+      enum: [full, read_only, locked]
+    Resolution:
+      type: string
+      enum: [recovered, account_suspended, written_off, canceled]
+    NextStep:
+      type: object
+      required: [type, at]
+      properties:
+        type:
+          type: string
+          enum: [provider_retry, charge_attempt, owner_reminder, resume_collection, access_downgrade, close]
+        at: { type: [string, 'null'], format: date-time }
+        description: { type: string, examples: ['Resume collection on Dec 9 if no payment'] }
+    CustomerRef:
+      type: object
+      required: [id, display_name, segment, status]
+      properties:
+        id: { $ref: '#/components/schemas/CustomerId' }
+        display_name: { type: string }
+        segment: { $ref: '#/components/schemas/Segment' }
+        status: { $ref: '#/components/schemas/CustomerStatus' }
+    Case:
+      type: object
+      required: [id, kind, customer, provider, invoice_id, amount_due, currency, state, access_stage, version, workflow_id, policy_version, holdout, created_at, updated_at]
+      properties:
+        id: { $ref: '#/components/schemas/CaseId' }
+        kind: { $ref: '#/components/schemas/CaseKind' }
+        customer: { $ref: '#/components/schemas/CustomerRef' }
+        provider: { type: string, examples: [stripe] }
+        invoice_id: { type: string, examples: [in_1QXyZ2LkdIwHu7ix] }
+        amount_due: { type: integer, minimum: 0, description: Minor units. }
+        currency: { $ref: '#/components/schemas/Currency' }
+        state: { $ref: '#/components/schemas/CaseState' }
+        mode: { oneOf: [{ $ref: '#/components/schemas/RecoveryMode' }, { type: 'null' }] }
+        suspension_reason: { oneOf: [{ $ref: '#/components/schemas/SuspensionReason' }, { type: 'null' }] }
+        access_stage: { $ref: '#/components/schemas/AccessStage' }
+        resolution: { oneOf: [{ $ref: '#/components/schemas/Resolution' }, { type: 'null' }] }
+        owner_id: { type: [string, 'null'] }
+        next_step: { oneOf: [{ $ref: '#/components/schemas/NextStep' }, { type: 'null' }] }
+        attempt_count: { type: integer, minimum: 0 }
+        flags:
+          type: array
+          items: { type: string, enum: [open_billing_ticket, provisional_customer, hard_decline, high_value] }
+        policy_version: { type: string }
+        holdout: { type: boolean }
+        workflow_id: { type: string, examples: [recovery-stripe-in_1QXyZ2LkdIwHu7ix] }
+        version: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        resolved_at: { type: [string, 'null'], format: date-time }
+      examples:
+        - id: cas_01JF3Q8Z7K2M4P6R8T0V2X4Z6B
+          kind: failed_payment
+          customer: { id: cus_01JF2A7M3N5P7Q9R1S3T5V7W9X, display_name: Northwind Analytics, segment: enterprise, status: active }
+          provider: stripe
+          invoice_id: in_1QXyZ2LkdIwHu7ix
+          amount_due: 1200000
+          currency: usd
+          state: active
+          mode: suspended
+          suspension_reason: promise_to_pay
+          access_stage: full
+          resolution: null
+          owner_id: usr_owner_dana
+          next_step: { type: resume_collection, at: '2026-12-09T15:00:00Z', description: Resume collection in managed mode if unpaid }
+          attempt_count: 2
+          flags: [high_value]
+          policy_version: '2026-11-28.1'
+          holdout: false
+          workflow_id: recovery-stripe-in_1QXyZ2LkdIwHu7ix
+          version: 7
+          created_at: '2026-11-30T09:12:44Z'
+          updated_at: '2026-12-02T15:01:09Z'
+          resolved_at: null
+    CaseDetail:
+      allOf:
+        - $ref: '#/components/schemas/Case'
+        - type: object
+          required: [live, allowed_actions]
+          properties:
+            live:
+              type: boolean
+              description: '`true` if `next_step` came from the workflow query, `false` if from the case store.'
+            allowed_actions:
+              type: array
+              description: Action types the caller may take now, given the case state and their scopes.
+              items: { $ref: '#/components/schemas/ActionType' }
+            open_billing_ticket_url: { type: [string, 'null'], format: uri }
+            recent_timeline:
+              type: array
+              maxItems: 5
+              items: { $ref: '#/components/schemas/TimelineEntry' }
+    TimelineEntry:
+      type: object
+      required: [id, case_id, at, type, summary, actor]
+      properties:
+        id: { type: string, pattern: '^tle_[0-9A-Z]{26}$' }
+        case_id: { $ref: '#/components/schemas/CaseId' }
+        at: { type: string, format: date-time }
+        type:
+          type: string
+          enum: [case_opened, payment_failed, payment_succeeded, payment_method_updated, invoice_overdue, dispute_opened, dispute_closed, support_ticket_flagged, mode_changed, access_changed, notice_sent, owner_alerted, action_recorded, recommendation_added, customer_linked, case_resolved]
+        summary: { type: string, examples: ['Collection suspended: promise to pay by Dec 9'] }
+        actor: { $ref: '#/components/schemas/Actor' }
+        data: { type: object, additionalProperties: true }
+
+    # ── Actions ──
+    ActionType:
+      type: string
+      enum: [start_outreach, log_outcome, pause, resume, extend_grace, waive, assign_owner, write_off]
+    ActionBase:
+      type: object
+      required: [type, reason]
+      properties:
+        reason: { type: string, minLength: 3, maxLength: 1000, description: Recorded in the audit log and timeline. }
+    ActionRequest:
+      oneOf:
+        - $ref: '#/components/schemas/StartOutreachAction'
+        - $ref: '#/components/schemas/LogOutcomeAction'
+        - $ref: '#/components/schemas/PauseAction'
+        - $ref: '#/components/schemas/ResumeAction'
+        - $ref: '#/components/schemas/ExtendGraceAction'
+        - $ref: '#/components/schemas/WaiveAction'
+        - $ref: '#/components/schemas/AssignOwnerAction'
+        - $ref: '#/components/schemas/WriteOffAction'
+      discriminator:
+        propertyName: type
+        mapping:
+          start_outreach: '#/components/schemas/StartOutreachAction'
+          log_outcome: '#/components/schemas/LogOutcomeAction'
+          pause: '#/components/schemas/PauseAction'
+          resume: '#/components/schemas/ResumeAction'
+          extend_grace: '#/components/schemas/ExtendGraceAction'
+          waive: '#/components/schemas/WaiveAction'
+          assign_owner: '#/components/schemas/AssignOwnerAction'
+          write_off: '#/components/schemas/WriteOffAction'
+    StartOutreachAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type]
+          properties:
+            type: { const: start_outreach }
+            channel: { type: string, enum: [phone, email, meeting, other], default: email }
+    LogOutcomeAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type, outcome]
+          properties:
+            type: { const: log_outcome }
+            outcome: { type: string, enum: [promise_to_pay, card_updated, dispute, churn_risk, no_response] }
+            promise_date: { type: string, format: date, description: Required when `outcome` is `promise_to_pay`. }
+          if: { properties: { outcome: { const: promise_to_pay } } }
+          then: { required: [promise_date] }
+    PauseAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type, pause_days]
+          properties:
+            type: { const: pause }
+            pause_days: { type: integer, minimum: 1, maximum: 30 }
+    ResumeAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type]
+          properties:
+            type: { const: resume }
+    ExtendGraceAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type, extra_days]
+          properties:
+            type: { const: extend_grace }
+            extra_days: { type: integer, minimum: 1, maximum: 30 }
+    WaiveAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type, waive]
+          properties:
+            type: { const: waive }
+            waive: { type: string, enum: [late_fee, access_downgrade] }
+    AssignOwnerAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type, owner_id]
+          properties:
+            type: { const: assign_owner }
+            owner_id: { type: string }
+    WriteOffAction:
+      allOf:
+        - $ref: '#/components/schemas/ActionBase'
+        - type: object
+          required: [type, amount]
+          properties:
+            type: { const: write_off }
+            amount: { type: integer, minimum: 1, description: Minor units; at most the amount due. }
+    Action:
+      type: object
+      required: [id, case_id, type, params, reason, status, actor, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/ActionId' }
+        case_id: { $ref: '#/components/schemas/CaseId' }
+        type: { $ref: '#/components/schemas/ActionType' }
+        params: { type: object, additionalProperties: true, description: The type-specific fields from the request. }
+        reason: { type: string }
+        status:
+          type: string
+          enum: [accepted, applied, rejected]
+          description: '`accepted` = signal sent; `applied` = Update succeeded; `rejected` = validator refused it.'
+        result:
+          type: [object, 'null']
+          description: The workflow's status after an Update.
+          properties:
+            mode: { $ref: '#/components/schemas/RecoveryMode' }
+            access_stage: { $ref: '#/components/schemas/AccessStage' }
+            next_step: { $ref: '#/components/schemas/NextStep' }
+        actor: { $ref: '#/components/schemas/Actor' }
+        temporal_ref: { type: string, description: Signal name or Update ID, for tracing. }
+        created_at: { type: string, format: date-time }
+      examples:
+        - id: act_01JF3QD4E6G8J0K2M4N6P8R0S2
+          case_id: cas_01JF3Q8Z7K2M4P6R8T0V2X4Z6B
+          type: log_outcome
+          params: { outcome: promise_to_pay, promise_date: '2026-12-09' }
+          reason: CFO confirmed payment by wire next Wednesday.
+          status: applied
+          result:
+            mode: suspended
+            access_stage: full
+            next_step: { type: resume_collection, at: '2026-12-09T15:00:00Z' }
+          actor: { type: user, id: usr_owner_dana, display_name: Dana (Account owner) }
+          temporal_ref: upd-6f1d8a52-3c1e-4b6e-9a8f-2d7c5e4b1a90
+          created_at: '2026-12-02T15:01:08Z'
+
+    # ── Recommendations and disputes ──
+    Recommendation:
+      type: object
+      required: [id, case_id, suggestion, reasons, facts_as_of, snapshot_hash, policy_version, within_policy_limits, created_at]
+      properties:
+        id: { type: string, pattern: '^rec_[0-9A-Z]{26}$' }
+        case_id: { $ref: '#/components/schemas/CaseId' }
+        suggestion:
+          type: object
+          properties:
+            mode: { $ref: '#/components/schemas/RecoveryMode' }
+            grace_days: { type: integer, minimum: 0 }
+            offer_extension: { type: boolean }
+            route_to: { type: string, enum: [automation, account_owner, support] }
+        reasons: { type: array, items: { type: string } }
+        facts_as_of: { type: string, format: date-time }
+        snapshot_hash: { type: string }
+        policy_version: { type: string }
+        within_policy_limits: { type: boolean }
+        decision: { type: [string, 'null'], enum: [accepted, overridden, null] }
+        decided_by: { type: [string, 'null'] }
+        decided_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+    RecommendationInput:
+      type: object
+      required: [suggestion, reasons, facts_as_of, snapshot_hash, policy_version]
+      properties:
+        suggestion: { $ref: '#/components/schemas/Recommendation/properties/suggestion' }
+        reasons: { type: array, items: { type: string }, minItems: 1 }
+        facts_as_of: { type: string, format: date-time }
+        snapshot_hash: { type: string }
+        policy_version: { type: string }
+        model: { type: string }
+    Dispute:
+      type: object
+      required: [case_id, provider_dispute_id, reason, amount, currency, status, respond_by]
+      properties:
+        case_id: { $ref: '#/components/schemas/CaseId' }
+        provider_dispute_id: { type: string, examples: [dp_1QXz9aLkdIwHu7ix] }
+        reason: { type: string, examples: [product_not_received] }
+        amount: { type: integer }
+        currency: { $ref: '#/components/schemas/Currency' }
+        status: { type: string, enum: [needs_response, evidence_ready, submitted, won, lost] }
+        respond_by: { type: string, format: date-time }
+        evidence:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [invoice, usage, contract, communication] }
+              ref: { type: string }
+              approved_by: { type: [string, 'null'] }
+
+    # ── Customers ──
+    CustomerStatus:
+      type: string
+      enum: [active, provisional, merged]
+    Customer:
+      type: object
+      required: [id, display_name, segment, status, created_at, updated_at]
+      properties:
+        id: { $ref: '#/components/schemas/CustomerId' }
+        display_name: { type: string }
+        segment: { $ref: '#/components/schemas/Segment' }
+        account_owner_id: { type: [string, 'null'] }
+        status: { $ref: '#/components/schemas/CustomerStatus' }
+        merged_into_id: { oneOf: [{ $ref: '#/components/schemas/CustomerId' }, { type: 'null' }] }
+        open_case_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CustomerDetail:
+      allOf:
+        - $ref: '#/components/schemas/Customer'
+        - type: object
+          required: [identities, latest_facts, open_cases]
+          properties:
+            identities:
+              type: array
+              items: { $ref: '#/components/schemas/Identity' }
+            latest_facts:
+              type: array
+              description: The newest fact of each type.
+              items: { $ref: '#/components/schemas/Fact' }
+            open_cases:
+              type: array
+              items: { $ref: '#/components/schemas/Case' }
+    IdType:
+      type: string
+      enum: [customer, org, account, email_domain]
+    Identity:
+      type: object
+      required: [id, customer_id, source, id_type, external_id, linked_by]
+      properties:
+        id: { type: string, pattern: '^idn_[0-9A-Z]{26}$' }
+        customer_id: { $ref: '#/components/schemas/CustomerId' }
+        source: { $ref: '#/components/schemas/Source' }
+        id_type: { $ref: '#/components/schemas/IdType' }
+        external_id: { type: string, examples: [cus_Qx81LkdIwHu7ix] }
+        linked_by: { type: string, enum: [rule, manual, import] }
+        batch_id: { type: [string, 'null'] }
+    FactType:
+      type: string
+      enum: [payment, usage_daily, account, support]
+    Fact:
+      type: object
+      required: [id, customer_id, fact_type, schema_version, as_of, value, source, source_ref]
+      properties:
+        id: { type: string, pattern: '^fct_[0-9A-Z]{26}$' }
+        customer_id: { $ref: '#/components/schemas/CustomerId' }
+        fact_type: { $ref: '#/components/schemas/FactType' }
+        schema_version: { type: integer, minimum: 1 }
+        as_of: { type: string, format: date-time }
+        value:
+          description: Shape depends on `fact_type` and `schema_version`.
+          oneOf:
+            - $ref: '#/components/schemas/PaymentFactValue'
+            - $ref: '#/components/schemas/SupportFactValue'
+            - type: object
+              additionalProperties: true
+        source: { $ref: '#/components/schemas/Source' }
+        source_ref: { type: string, description: The record's ID in the source, for deduplication. }
+        batch_id: { type: [string, 'null'] }
+    PaymentFactValue:
+      type: object
+      required: [event]
+      properties:
+        event: { type: string, enum: [paid_on_time, paid_late, failed, refunded] }
+        invoice_id: { type: string }
+        amount: { type: integer }
+        currency: { $ref: '#/components/schemas/Currency' }
+        days_late: { type: integer, minimum: 0 }
+    SupportFactValue:
+      type: object
+      description: Ticket text is never stored, only the category, date and link.
+      required: [open_billing_ticket]
+      properties:
+        open_billing_ticket: { type: boolean }
+        category: { type: string, enum: [billing_complaint, cancellation, refund_request, other] }
+        ticket_url: { type: string, format: uri }
+        opened_at: { type: string, format: date-time }
+
+    # ── Ingest ──
+    IngestCustomer:
+      type: object
+      required: [external_id, display_name, segment]
+      properties:
+        external_id: { type: string, description: The customer's ID in the sending system. }
+        display_name: { type: string, maxLength: 200 }
+        segment: { $ref: '#/components/schemas/Segment' }
+        account_owner_email: { type: string, format: email }
+        identities:
+          type: array
+          description: Extra outside IDs, e.g. the Stripe customer ID.
+          items:
+            type: object
+            required: [source, id_type, external_id]
+            properties:
+              source: { $ref: '#/components/schemas/Source' }
+              id_type: { $ref: '#/components/schemas/IdType' }
+              external_id: { type: string }
+    IngestIdentity:
+      type: object
+      required: [source, id_type, external_id]
+      properties:
+        customer_id: { $ref: '#/components/schemas/CustomerId' }
+        match:
+          type: object
+          description: Find the customer by an identity they already have, when `customer_id` is not known.
+          required: [source, id_type, external_id]
+          properties:
+            source: { $ref: '#/components/schemas/Source' }
+            id_type: { $ref: '#/components/schemas/IdType' }
+            external_id: { type: string }
+        source: { $ref: '#/components/schemas/Source' }
+        id_type: { $ref: '#/components/schemas/IdType' }
+        external_id: { type: string }
+    IngestFact:
+      type: object
+      required: [fact_type, as_of, value, source, source_ref]
+      properties:
+        customer_id: { $ref: '#/components/schemas/CustomerId' }
+        match: { $ref: '#/components/schemas/IngestIdentity/properties/match' }
+        fact_type: { $ref: '#/components/schemas/FactType' }
+        schema_version: { type: integer, minimum: 1, default: 1 }
+        as_of: { type: string, format: date-time }
+        value: { $ref: '#/components/schemas/Fact/properties/value' }
+        source: { $ref: '#/components/schemas/Source' }
+        source_ref: { type: string }
+    BatchKind:
+      type: string
+      enum: [api, csv, stream, crm_sync, backfill]
+    BatchStatus:
+      type: string
+      enum: [validating, dry_run_ready, committing, committed, failed, rolled_back]
+    Batch:
+      type: object
+      required: [id, kind, status, dry_run, rows_in, rows_matched, rows_unmatched, rows_errored, created_at]
+      properties:
+        id: { type: string, pattern: '^bat_[0-9A-Z]{26}$' }
+        kind: { $ref: '#/components/schemas/BatchKind' }
+        status: { $ref: '#/components/schemas/BatchStatus' }
+        dry_run: { type: boolean }
+        filename: { type: [string, 'null'] }
+        rows_in: { type: integer, minimum: 0 }
+        rows_matched: { type: integer, minimum: 0 }
+        rows_unmatched: { type: integer, minimum: 0 }
+        rows_errored: { type: integer, minimum: 0 }
+        match_rate: { type: number, minimum: 0, maximum: 1 }
+        errors:
+          type: array
+          maxItems: 100
+          description: The first 100 row errors.
+          items:
+            type: object
+            required: [row, field, message]
+            properties:
+              row: { type: integer }
+              field: { type: string }
+              message: { type: string }
+        workflow_id: { type: [string, 'null'], examples: [import-bat_01JF3Q5V7X9Z1B3D5F7H9K1M3P] }
+        created_by: { $ref: '#/components/schemas/Actor' }
+        created_at: { type: string, format: date-time }
+        committed_at: { type: [string, 'null'], format: date-time }
+      examples:
+        - id: bat_01JF3Q5V7X9Z1B3D5F7H9K1M3P
+          kind: csv
+          status: dry_run_ready
+          dry_run: true
+          filename: roster-2026-12-01.csv
+          rows_in: 240
+          rows_matched: 228
+          rows_unmatched: 9
+          rows_errored: 3
+          match_rate: 0.95
+          errors:
+            - { row: 17, field: segment, message: "'smb' is not one of self_serve, managed, enterprise" }
+          workflow_id: import-bat_01JF3Q5V7X9Z1B3D5F7H9K1M3P
+          created_by: { type: user, id: usr_admin_sam }
+          created_at: '2026-12-02T14:40:00Z'
+          committed_at: null
+    UnmatchedStatus:
+      type: string
+      enum: [open, linked, ignored]
+    UnmatchedRecord:
+      type: object
+      required: [id, source, candidate_keys, status, created_at]
+      properties:
+        id: { type: string, pattern: '^unm_[0-9A-Z]{26}$' }
+        source: { $ref: '#/components/schemas/Source' }
+        record_kind: { type: string, enum: [event, customer, identity, fact] }
+        candidate_keys:
+          type: object
+          additionalProperties: { type: string }
+          examples: [{ stripe_customer_id: cus_Qx99ZzUnknown, email_domain: acme-labs.io }]
+        summary: { type: string, examples: ['Stripe invoice.payment_failed for $480.00'] }
+        case_id: { oneOf: [{ $ref: '#/components/schemas/CaseId' }, { type: 'null' }], description: Set when the record opened a case under a provisional customer. }
+        status: { $ref: '#/components/schemas/UnmatchedStatus' }
+        linked_customer_id: { oneOf: [{ $ref: '#/components/schemas/CustomerId' }, { type: 'null' }] }
+        resolved_by: { type: [string, 'null'] }
+        batch_id: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        resolved_at: { type: [string, 'null'], format: date-time }
+    MappingRuleInput:
+      type: object
+      required: [source, field_path, id_type, priority]
+      properties:
+        source: { $ref: '#/components/schemas/Source' }
+        field_path: { type: string, examples: [metadata.crm_account_id] }
+        id_type: { $ref: '#/components/schemas/IdType' }
+        priority: { type: integer, minimum: 1, maximum: 100 }
+        active: { type: boolean, default: true }
+    MappingRule:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id: { type: string, pattern: '^mpr_[0-9A-Z]{26}$' }
+        - $ref: '#/components/schemas/MappingRuleInput'
+
+    # ── Policies ──
+    PolicySummary:
+      type: object
+      required: [version, status, created_at]
+      properties:
+        version: { type: string, examples: ['2026-11-28.1'] }
+        status: { type: string, enum: [draft, live, retired] }
+        notes: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        published_at: { type: [string, 'null'], format: date-time }
+    SegmentPolicy:
+      type: object
+      required: [start_mode, grace_days, access_stages, owner_outreach, max_promise_days]
+      properties:
+        start_mode: { $ref: '#/components/schemas/RecoveryMode' }
+        grace_days: { type: integer, minimum: 0 }
+        retry_schedule_days:
+          type: array
+          description: Days after failure for managed-mode attempts.
+          items: { type: integer, minimum: 0 }
+        access_stages:
+          type: array
+          description: When each access stage starts, in days after failure.
+          items:
+            type: object
+            required: [stage, after_days]
+            properties:
+              stage: { $ref: '#/components/schemas/AccessStage' }
+              after_days: { type: integer, minimum: 0 }
+        owner_outreach: { type: boolean, description: Alert the account owner and suspend automation. }
+        owner_silence_days: { type: integer, minimum: 1 }
+        max_promise_days: { type: integer, minimum: 0 }
+        pause_on_open_billing_ticket: { type: boolean, default: true }
+        high_value_threshold: { type: integer, minimum: 0, description: Minor units. }
+    Policy:
+      allOf:
+        - $ref: '#/components/schemas/PolicySummary'
+        - type: object
+          required: [segments, default_segment]
+          properties:
+            default_segment:
+              $ref: '#/components/schemas/Segment'
+              description: The cautious policy used for provisional customers.
+            segments:
+              type: object
+              propertyNames: { $ref: '#/components/schemas/Segment' }
+              additionalProperties: { $ref: '#/components/schemas/SegmentPolicy' }
+      examples:
+        - version: '2026-11-28.1'
+          status: live
+          notes: Enterprise owners get 14 days for a promise to pay.
+          created_by: usr_finance_lee
+          created_at: '2026-11-28T10:00:00Z'
+          published_at: '2026-11-28T16:30:00Z'
+          default_segment: managed
+          segments:
+            self_serve:
+              start_mode: delegated
+              grace_days: 7
+              retry_schedule_days: [1, 3, 5, 7]
+              access_stages: [{ stage: read_only, after_days: 7 }, { stage: locked, after_days: 21 }]
+              owner_outreach: false
+              max_promise_days: 0
+              pause_on_open_billing_ticket: true
+            managed:
+              start_mode: delegated
+              grace_days: 14
+              retry_schedule_days: [2, 5, 9, 14]
+              access_stages: [{ stage: read_only, after_days: 21 }, { stage: locked, after_days: 45 }]
+              owner_outreach: true
+              owner_silence_days: 5
+              max_promise_days: 10
+              pause_on_open_billing_ticket: true
+            enterprise:
+              start_mode: suspended
+              grace_days: 30
+              retry_schedule_days: [7, 14, 21]
+              access_stages: [{ stage: read_only, after_days: 60 }]
+              owner_outreach: true
+              owner_silence_days: 3
+              max_promise_days: 14
+              pause_on_open_billing_ticket: true
+              high_value_threshold: 500000
+    PolicyDecision:
+      type: object
+      required: [policy_version, segment, start_mode, grace_days, owner_outreach, reasons]
+      properties:
+        policy_version: { type: string }
+        segment: { $ref: '#/components/schemas/Segment' }
+        start_mode: { $ref: '#/components/schemas/RecoveryMode' }
+        grace_days: { type: integer }
+        retry_schedule_days: { type: array, items: { type: integer } }
+        access_stages: { $ref: '#/components/schemas/SegmentPolicy/properties/access_stages' }
+        owner_outreach: { type: boolean }
+        paused_for_billing_ticket: { type: boolean }
+        reasons:
+          type: array
+          items: { type: string }
+          examples: [['Enterprise segment starts suspended', 'Amount $12,000.00 is above the high-value threshold', 'Owner Dana is alerted']]
+
+    # ── Audit and metrics ──
+    AuditEvent:
+      type: object
+      required: [id, at, actor, action, target, request_id]
+      properties:
+        id: { type: string, pattern: '^aud_[0-9A-Z]{26}$' }
+        at: { type: string, format: date-time }
+        actor: { $ref: '#/components/schemas/Actor' }
+        client_id: { type: string, examples: [ops-console] }
+        action: { type: string, examples: [case.action.log_outcome, ingest.batch.commit, unmatched.link, webhook_subscription.create] }
+        target:
+          type: object
+          required: [type, id]
+          properties:
+            type: { type: string, enum: [case, customer, batch, unmatched_record, policy, webhook_subscription, recommendation] }
+            id: { type: string }
+        reason: { type: [string, 'null'] }
+        outcome: { type: string, enum: [success, rejected, error] }
+        request_id: { type: string }
+        changes: { type: object, additionalProperties: true }
+    MetricCell:
+      type: object
+      required: [cases, recovered, recovery_rate, recovered_amount]
+      properties:
+        cases: { type: integer }
+        recovered: { type: integer }
+        recovery_rate: { type: number }
+        recovered_amount: { type: integer, description: Minor units. }
+    RecoveryMetrics:
+      type: object
+      required: [from, to, currency, groups]
+      properties:
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        currency: { $ref: '#/components/schemas/Currency' }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [key, treatment]
+            properties:
+              key: { type: string }
+              treatment: { $ref: '#/components/schemas/MetricCell' }
+              holdout: { oneOf: [{ $ref: '#/components/schemas/MetricCell' }, { type: 'null' }] }
+              lift_pts: { type: [number, 'null'], description: Recovery rate difference in percentage points. }
+
+    # ── Webhooks ──
+    WebhookEventType:
+      type: string
+      enum: [case.opened, case.mode_changed, case.access_changed, case.action_recorded, case.owner_assigned, case.resolved, customer.unmatched, ping]
+    WebhookSubscription:
+      type: object
+      required: [id, url, events, active, created_at]
+      properties:
+        id: { type: string, pattern: '^whs_[0-9A-Z]{26}$' }
+        url: { type: string, format: uri }
+        events: { type: array, items: { $ref: '#/components/schemas/WebhookEventType' } }
+        description: { type: string }
+        active: { type: boolean }
+        created_at: { type: string, format: date-time }
+    DeliveryStatus:
+      type: string
+      enum: [pending, succeeded, failed, retrying]
+    WebhookDelivery:
+      type: object
+      required: [id, subscription_id, event_id, event_type, status, attempts, created_at]
+      properties:
+        id: { type: string, pattern: '^whd_[0-9A-Z]{26}$' }
+        subscription_id: { type: string }
+        event_id: { $ref: '#/components/schemas/WebhookEventId' }
+        event_type: { $ref: '#/components/schemas/WebhookEventType' }
+        status: { $ref: '#/components/schemas/DeliveryStatus' }
+        attempts: { type: integer, minimum: 0 }
+        last_response_status: { type: [integer, 'null'] }
+        last_error: { type: [string, 'null'] }
+        next_attempt_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+    WebhookEvent:
+      type: object
+      required: [id, type, created_at, data]
+      properties:
+        id: { $ref: '#/components/schemas/WebhookEventId' }
+        type: { $ref: '#/components/schemas/WebhookEventType' }
+        created_at: { type: string, format: date-time }
+        data:
+          type: object
+          description: For `case.*` events, the case after the change plus what changed.
+          properties:
+            case: { $ref: '#/components/schemas/Case' }
+            previous: { type: object, additionalProperties: true, examples: [{ mode: delegated }] }
+            action: { $ref: '#/components/schemas/Action' }
+            unmatched_record: { $ref: '#/components/schemas/UnmatchedRecord' }
+
+    # ── Internal ──
+    DomainEvent:
+      type: object
+      description: A provider or support event after the gateway has verified, deduplicated and normalized it.
+      required: [event_id, type, provider, occurred_at, invoice_id, provider_customer_id]
+      properties:
+        event_id: { type: string, description: The provider's event ID; also the Idempotency-Key., examples: [evt_1QXyZ5LkdIwHu7ix] }
+        type:
+          type: string
+          enum: [payment_failed, payment_succeeded, payment_method_updated, invoice_overdue, dispute_opened, dispute_closed, support_ticket_flagged]
+        provider: { type: string, examples: [stripe] }
+        occurred_at: { type: string, format: date-time }
+        invoice_id: { type: string }
+        provider_customer_id: { type: string, examples: [cus_Qx81LkdIwHu7ix] }
+        amount_due: { type: integer, minimum: 0 }
+        currency: { $ref: '#/components/schemas/Currency' }
+        decline_code: { type: [string, 'null'], examples: [insufficient_funds] }
+        hard_decline: { type: boolean, default: false }
+        attempt_count: { type: integer, minimum: 0 }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+          description: Provider metadata used by mapping rules, e.g. `crm_account_id`.
+    EventResult:
+      type: object
+      required: [case_id, workflow_id, customer_id, matched_by, case_created]
+      properties:
+        case_id: { $ref: '#/components/schemas/CaseId' }
+        workflow_id: { type: string }
+        customer_id: { $ref: '#/components/schemas/CustomerId' }
+        matched_by: { type: string, enum: [identity, mapping_rule, provisional] }
+        case_created: { type: boolean }
+        unmatched_id: { type: [string, 'null'] }
+    CaseStateWrite:
+      type: object
+      required: [expected_version, state, access_stage, timeline]
+      properties:
+        expected_version: { type: integer, minimum: 0 }
+        state: { $ref: '#/components/schemas/CaseState' }
+        mode: { oneOf: [{ $ref: '#/components/schemas/RecoveryMode' }, { type: 'null' }] }
+        suspension_reason: { oneOf: [{ $ref: '#/components/schemas/SuspensionReason' }, { type: 'null' }] }
+        access_stage: { $ref: '#/components/schemas/AccessStage' }
+        resolution: { oneOf: [{ $ref: '#/components/schemas/Resolution' }, { type: 'null' }] }
+        owner_id: { type: [string, 'null'] }
+        next_step: { oneOf: [{ $ref: '#/components/schemas/NextStep' }, { type: 'null' }] }
+        attempt_count: { type: integer, minimum: 0 }
+        amount_due: { type: integer, minimum: 0 }
+        timeline:
+          type: array
+          minItems: 1
+          description: Entries to append for this change.
+          items:
+            type: object
+            required: [type, summary]
+            properties:
+              type: { $ref: '#/components/schemas/TimelineEntry/properties/type' }
+              summary: { type: string }
+              data: { type: object, additionalProperties: true }
+    CustomerSnapshot:
+      type: object
+      required: [customer, as_of, snapshot_hash, facts, stale]
+      properties:
+        customer: { $ref: '#/components/schemas/Customer' }
+        as_of: { type: string, format: date-time }
+        snapshot_hash: { type: string }
+        facts:
+          type: array
+          description: The newest fact of each type at `as_of`.
+          items: { $ref: '#/components/schemas/Fact' }
+        open_billing_ticket: { type: boolean }
+        late_payments_12m: { type: integer, minimum: 0 }
+        stale:
+          type: boolean
+          description: '`true` if any fact the AI needs is older than its freshness window; the workflow then uses rules only.'
+
+    # ── Platform ──
+    Me:
+      type: object
+      required: [id, display_name, role, scopes]
+      properties:
+        id: { type: string, examples: [usr_owner_dana] }
+        display_name: { type: string, examples: [Dana Ortiz] }
+        role: { type: string, enum: [account_owner, support_agent, finance, admin, service] }
+        scopes: { type: array, items: { type: string } }
+        owner_scoped:
+          type: boolean
+          description: '`true` if case and customer lists are limited to the accounts this user owns.'
+    Health:
+      type: object
+      required: [status, checks]
+      properties:
+        status: { type: string, enum: [ok, degraded, down] }
+        checks:
+          type: object
+          properties:
+            postgres: { type: string, enum: [ok, down] }
+            temporal: { type: string, enum: [ok, down] }
+        version: { type: string }

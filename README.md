@@ -1,0 +1,107 @@
+# Recoup
+
+> **Prototype / proof of concept.** Recoup is a demonstration of a
+> [Temporal](https://temporal.io) application. It is not production software, is
+> not affiliated with or endorsed by Temporal or Stripe, and should only ever be
+> run against test-mode payment accounts with fake data.
+
+Recoup orchestrates failed-payment recovery for B2B subscription software. When
+a payment fails, the payment provider (Stripe first) keeps doing what it does
+well: retries and dunning emails. Recoup handles what sits around them:
+
+- choosing a recovery path per customer (let the provider retry, pause
+  collection while an account owner steps in, or collect on its own schedule)
+- deciding what the customer can still access while a payment is outstanding
+- involving the right person (account owner, support, finance) at the right time
+- keeping an auditable record of every case from failure to resolution
+
+Each failed invoice becomes one durable Temporal workflow, so timers, human
+input and retries survive restarts and deploys.
+
+## Architecture
+
+```
+ Event data                       Customer data
+ (Stripe, support desk,           (Direct API, CSV upload,
+  event stream)                    CRM sync)
+      │                                 │
+      ▼                                 │
+ ┌──────────┐   POST /v1/internal/events│
+ │ gateway  │──────────────┐            │
+ └──────────┘              ▼            ▼
+                     ┌────────────────────────┐      ┌──────────┐
+   console ────────▶ │ cases (Case API)       │◀────▶│ Postgres │
+                     │ only service that      │      └──────────┘
+                     │ starts/signals         │
+                     │ workflows              │
+                     └───────────┬────────────┘
+                                 ▼
+                         ┌───────────────┐   poll    ┌──────────┐
+                         │   Temporal    │◀──────────│  worker  │
+                         └───────────────┘           └──────────┘
+```
+
+- **gateway**: verifies and deduplicates inbound webhooks, then posts them to
+  the Case API. Holds no Temporal credentials.
+- **cases**: the Case API (FastAPI). Owns the Postgres case and customer store
+  and is the only service that starts or signals workflows.
+- **worker**: Temporal workflows and activities. Opens outbound connections
+  only, and writes case state back through the Case API.
+- **console**: the ops console, a client of the Case API.
+
+The Case API and gateway can run as one process (`deploy/combined.py`) or as
+separate deployments. The worker always runs on its own.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `cases/` | Case API (FastAPI), database models, migrations |
+| `gateway/` | Event gateway (FastAPI) |
+| `worker/` | Temporal workflows and activities |
+| `shared/` | Event and contract models, settings shared by the Python services |
+| `console/` | Ops console (Next.js), plus a mock Case API for development |
+| `deploy/` | Dockerfile, docker-compose, and the combined one-process entrypoint |
+| `demo/` | Webhook fixtures, sample CSV roster, demo scripts |
+| `docs/` | Design notes and guides |
+| `openapi.yaml` | The Case API contract |
+
+## Getting started
+
+Requires [uv](https://docs.astral.sh/uv/), Docker, and Node with pnpm for the
+console.
+
+```sh
+uv sync                                  # install all Python packages
+docker compose -f deploy/docker-compose.yml up -d   # Postgres + Temporal dev server
+
+# run everything in one process ...
+uv run uvicorn combined:app --app-dir deploy --reload
+# ... or each service on its own
+uv run uvicorn recoup_cases.main:app --port 8000 --reload
+uv run uvicorn recoup_gateway.main:app --port 8001 --reload
+
+uv run python -m recoup_worker           # Temporal worker
+```
+
+Ops console (Next.js), against a stateful mock of the Case API until the real
+one is built:
+
+```sh
+cd console
+pnpm install
+pnpm dev:all        # mock Case API on :4010 + console on :3000
+```
+
+See [`console/README.md`](console/README.md) for details. Setup for the demo
+scenarios will be added as they are built.
+
+## Status
+
+- `openapi.yaml`: full draft of the Case API contract.
+- `console/`: demo screens built, running against a mock API generated from the contract.
+- `cases/`, `gateway/`, `worker/`: scaffolded; implementation in progress.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
