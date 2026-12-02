@@ -1806,6 +1806,30 @@ export interface components {
             /** @description `true` if any fact the AI needs is older than its freshness window; the workflow then uses rules only. */
             stale: boolean;
         };
+        /**
+         * @example {
+         *       "id": "usr_admin_sam",
+         *       "display_name": "Sam Rivera",
+         *       "role": "admin",
+         *       "scopes": [
+         *         "cases:read",
+         *         "cases:act",
+         *         "cases:write_off",
+         *         "customers:read",
+         *         "customers:write",
+         *         "ingest:read",
+         *         "ingest:write",
+         *         "ingest:admin",
+         *         "policies:read",
+         *         "policies:write",
+         *         "policies:publish",
+         *         "audit:read",
+         *         "metrics:read",
+         *         "webhooks:manage"
+         *       ],
+         *       "owner_scoped": false
+         *     }
+         */
         Me: {
             /** @example usr_owner_dana */
             id: string;

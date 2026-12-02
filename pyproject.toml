@@ -29,6 +29,7 @@ dev = [
     "pytest-asyncio>=0.24",
     "httpx>=0.27",
     "ruff>=0.6",
+    "datamodel-code-generator>=0.107.0",
 ]
 
 [tool.ruff]
@@ -39,9 +40,31 @@ src = ["cases/src", "gateway/src", "worker/src", "shared/src", "deploy"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
+[tool.ruff.lint.per-file-ignores]
+# Generated from openapi.yaml; long lines come from spec descriptions.
+"shared/src/recoup_shared/api_models.py" = ["E501"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["recoup_cases", "recoup_gateway", "recoup_worker", "recoup_shared", "combined"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 addopts = "--import-mode=importlib"
+
+# Pydantic models generated from the contract. Regenerate with: uv run datamodel-codegen
+[tool.datamodel-codegen]
+input = "openapi.yaml"
+input-file-type = "openapi"
+output = "shared/src/recoup_shared/api_models.py"
+output-model-type = "pydantic_v2.BaseModel"
+target-python-version = "3.12"
+use-standard-collections = true
+use-union-operator = true
+use-annotated = true
+use-schema-description = true
+field-constraints = true
+output-datetime-class = "AwareDatetime"
+disable-timestamp = true
+formatters = ["ruff-format", "ruff-check"]
+naming-strategy = "parent-prefixed"
+custom-file-header = "# Generated from openapi.yaml by datamodel-codegen. Do not edit by hand.\n# Regenerate with: uv run datamodel-codegen"

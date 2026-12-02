@@ -11,3 +11,5 @@ class Settings(BaseSettings):
     temporal_namespace: str = "default"
     case_api_base_url: str = "http://localhost:8000"
     stripe_webhook_secret: str = ""
+    # Path to the Case API contract; blank means openapi.yaml at the repository root.
+    openapi_path: str = ""

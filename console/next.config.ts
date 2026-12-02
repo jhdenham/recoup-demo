@@ -4,7 +4,7 @@ const nextConfig: NextConfig = {
   /* config options here */
   cacheComponents: true,
   devIndicators: {
-    position: 'bottom-right', // 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'
+    position: "bottom-right", // 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right'
   },
   partialPrefetching: true,
   turbopack: {

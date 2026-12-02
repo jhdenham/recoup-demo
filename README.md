@@ -108,6 +108,20 @@ cd console && pnpm format && pnpm lint && pnpm typecheck   # console
 
 CI runs the same checks on every push and pull request.
 
+### The contract
+
+`openapi.yaml` is the source of truth. After changing it, regenerate both clients of it:
+
+```sh
+uv run datamodel-codegen        # Pydantic models -> shared/src/recoup_shared/api_models.py
+cd console && pnpm gen:api      # TypeScript types -> console/src/lib/api/schema.d.ts
+```
+
+The Case API answers every operation in the contract from startup. Operations without a real
+handler return their example response with `X-Stub: true`; `x-status: planned` operations return
+`501` with `code: not_implemented`. Real routes are registered first and replace stubs one at a
+time. Errors are RFC 9457 problem details, and every response carries `X-Request-Id`.
+
 ## Status
 
 - `openapi.yaml`: full draft of the Case API contract.

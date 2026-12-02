@@ -2595,6 +2595,12 @@ components:
         owner_scoped:
           type: boolean
           description: '`true` if case and customer lists are limited to the accounts this user owns.'
+      examples:
+        - id: usr_admin_sam
+          display_name: Sam Rivera
+          role: admin
+          scopes: [cases:read, cases:act, cases:write_off, customers:read, customers:write, ingest:read, ingest:write, ingest:admin, policies:read, policies:write, policies:publish, audit:read, metrics:read, webhooks:manage]
+          owner_scoped: false
     Health:
       type: object
       required: [status, checks]
