@@ -68,12 +68,14 @@ separate deployments. The worker always runs on its own.
 
 ## Getting started
 
-Requires [uv](https://docs.astral.sh/uv/), Docker, and Node with pnpm for the
-console.
+Requires [uv](https://docs.astral.sh/uv/), Docker (for Postgres), the
+[Temporal CLI](https://docs.temporal.io/cli) (`brew install temporal`), and Node
+with pnpm for the console.
 
 ```sh
 uv sync                                  # install all Python packages
-docker compose -f deploy/docker-compose.yml up -d   # Postgres + Temporal dev server
+docker compose -f deploy/docker-compose.yml up -d   # Postgres
+./deploy/temporal-dev.sh                 # Temporal dev server; Web UI at http://localhost:8233
 
 # run everything in one process ...
 uv run uvicorn combined:app --app-dir deploy --reload

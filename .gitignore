@@ -22,3 +22,4 @@ console/dist/
 .DS_Store
 .idea/
 .vscode/
+.temporal/

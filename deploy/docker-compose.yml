@@ -1,4 +1,5 @@
-# Local dependencies for development: Postgres and a Temporal dev server.
+# Local dependencies for development: Postgres.
+# Temporal runs from the Temporal CLI instead (deploy/temporal-dev.sh).
 services:
   postgres:
     image: postgres:16
@@ -10,14 +11,6 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-
-  temporal:
-    # Temporal CLI dev server (frontend on 7233, Web UI on 8233).
-    image: temporalio/temporal:latest
-    command: ["server", "start-dev", "--ip", "0.0.0.0"]
-    ports:
-      - "7233:7233"
-      - "8233:8233"
 
 volumes:
   pgdata:
