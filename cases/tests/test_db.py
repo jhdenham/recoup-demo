@@ -1,46 +1,10 @@
 """Integration test against a real Postgres (`DATABASE_URL`). Skips if none is reachable."""
 
-import uuid
-from collections.abc import Iterator
-
-import pytest
-from sqlalchemy import Engine, create_engine, event, inspect, text
+from sqlalchemy import Engine, inspect, text
 
 from recoup_cases import seed_data as data
 from recoup_cases.db import Base, create_schema
 from recoup_cases.seed import seed
-from recoup_shared.settings import Settings
-
-
-@pytest.fixture
-def engine() -> Iterator[Engine]:
-    url = Settings().database_url
-    admin = create_engine(url, connect_args={"connect_timeout": 2})
-    try:
-        with admin.connect():
-            pass
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"Postgres not reachable at DATABASE_URL: {type(exc).__name__}")
-
-    # A throwaway schema so the test never touches the real tables.
-    schema = f"test_{uuid.uuid4().hex[:12]}"
-    with admin.begin() as conn:
-        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    eng = create_engine(url)
-
-    @event.listens_for(eng, "connect")
-    def _search_path(dbapi_conn, _record) -> None:  # type: ignore[no-untyped-def]
-        with dbapi_conn.cursor() as cur:
-            cur.execute(f'SET search_path TO "{schema}"')
-        dbapi_conn.commit()
-
-    try:
-        yield eng
-    finally:
-        eng.dispose()
-        with admin.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        admin.dispose()
 
 
 def test_startup_creates_all_tables(engine: Engine) -> None:
@@ -54,6 +18,9 @@ def test_seed_is_complete_and_idempotent(engine: Engine) -> None:
     assert first["users"] == len(data.PERSONAS) + len(data.OTHER_USERS)
     assert first["customers"] == len(data.CUSTOMERS)
     assert first["mapping_rules"] == 1
+    assert first["cases"] == len(data.CASES)
+    assert first["case_timeline"] > len(data.CASES)
+    assert first["audit_events"] == 1
 
     with engine.connect() as conn:
         q = lambda sql: conn.execute(text(sql)).scalar()  # noqa: E731
@@ -74,3 +41,13 @@ def test_seed_is_complete_and_idempotent(engine: Engine) -> None:
             >= 1
         )
         assert q("SELECT count(*) FROM users WHERE persona IN ('gateway', 'worker')") == 2
+
+
+def test_seed_updates_persona_scopes(engine: Engine) -> None:
+    seed(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE users SET scopes = '[]' WHERE persona = 'worker'"))
+    seed(engine)
+    with engine.connect() as conn:
+        scopes = conn.execute(text("SELECT scopes FROM users WHERE persona = 'worker'")).scalar()
+    assert set(scopes) == {"internal:state", "policies:read"}

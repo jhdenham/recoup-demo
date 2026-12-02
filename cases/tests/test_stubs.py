@@ -1,9 +1,12 @@
 import re
+from collections.abc import Iterator
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from recoup_cases import seed_data
+from recoup_cases.auth import Principal, current_user, scopes_for
 from recoup_cases.main import app
 from recoup_cases.problems import ProblemError, install_problem_handling
 from recoup_cases.stubs import example_for, load_spec, register_stub_routes
@@ -11,6 +14,52 @@ from recoup_shared import api_models
 
 SPEC = load_spec()
 client = TestClient(app)
+
+# Personas from the seed data, so stub tests need no database.
+PRINCIPALS = {
+    key: Principal(
+        id=p["id"],
+        display_name=p["display_name"],
+        role=p["role"],
+        scopes=frozenset(p["scopes"]),
+        owner_scoped=p["owner_scoped"],
+    )
+    for key, p in seed_data.PERSONAS.items()
+}
+
+
+def _principal_from_token(request: Request) -> Principal:
+    token = request.headers.get("authorization", "").removeprefix("Bearer dev-")
+    if token not in PRINCIPALS:
+        raise ProblemError(401, "unauthorized", "Unknown token")
+    return PRINCIPALS[token]
+
+
+@pytest.fixture(autouse=True)
+def _in_memory_personas() -> Iterator[None]:
+    app.dependency_overrides[current_user] = _principal_from_token
+    yield
+    app.dependency_overrides.pop(current_user, None)
+
+
+def _auth(persona: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer dev-{persona}"}
+
+
+def _persona_for(op: dict) -> str:
+    """A persona that holds the operation's scopes (admin for people, else a service)."""
+    alternatives = scopes_for(SPEC, op)
+    for persona in ("admin", "gateway", "worker"):
+        if not alternatives or any(a <= PRINCIPALS[persona].scopes for a in alternatives):
+            return persona
+    raise AssertionError(f"No persona has the scopes for {op['operationId']}")
+
+
+STUBBED = {
+    name.removeprefix("stub:")
+    for route in app.router.routes
+    if (name := getattr(route, "name", "")).startswith("stub:")
+}
 
 OPERATIONS = [
     (method, path, op)
@@ -51,12 +100,14 @@ def _assert_problem(response, status: int, code: str) -> dict:
     ("method", "path", "op"), OPERATIONS, ids=[op["operationId"] for _, _, op in OPERATIONS]
 )
 def test_every_operation_answers(method: str, path: str, op: dict) -> None:
+    if path != "/healthz" and op["operationId"] not in STUBBED:
+        pytest.skip("Real handler; covered by its own tests.")
     url = _url(path, SPEC["paths"][path])
     response = client.request(
         method.upper(),
         url,
         json=None if method in ("get", "delete") else {},
-        headers={"Idempotency-Key": "test-key-0001"},
+        headers={"Idempotency-Key": "test-key-0001", **_auth(_persona_for(op))},
     )
     assert response.headers["x-request-id"].startswith("req_")
     if op["x-status"] == "planned":
@@ -78,14 +129,27 @@ def test_wrong_method_is_a_problem() -> None:
     _assert_problem(client.delete("/healthz"), 405, "method_not_allowed")
 
 
-def test_console_critical_examples() -> None:
-    me = client.get("/v1/me").json()
-    assert "cases:read" in me["scopes"] and "webhooks:manage" in me["scopes"]
-    cases = client.get("/v1/cases").json()
-    assert cases["data"][0]["id"].startswith("cas_")
-    assert cases["has_more"] is False and cases["next_cursor"] is None
-    case = client.get(f"/v1/cases/{cases['data'][0]['id']}").json()
-    assert {"live", "allowed_actions", "customer"} <= case.keys()
+def test_stubs_enforce_scopes() -> None:
+    _assert_problem(client.get("/v1/webhook-subscriptions"), 401, "unauthorized")
+    body = _assert_problem(
+        client.get("/v1/webhook-subscriptions", headers=_auth("owner")), 403, "scope_missing"
+    )
+    assert "webhooks:manage" in body["detail"]
+    response = client.get("/v1/webhook-subscriptions", headers=_auth("admin"))
+    assert response.status_code == 200 and response.headers["x-stub"] == "true"
+
+
+def test_planned_operations_check_scopes_first() -> None:
+    _assert_problem(
+        client.post("/v1/copilot/questions", json={}, headers=_auth("gateway")),
+        403,
+        "scope_missing",
+    )
+
+
+def test_real_handlers_replace_built_stubs() -> None:
+    for operation_id in ("getMe", "listCases", "getCase", "evaluatePolicy", "listAuditEvents"):
+        assert operation_id not in STUBBED
 
 
 def _app_with(handler) -> TestClient:
@@ -135,13 +199,10 @@ def test_validation_error_is_a_problem() -> None:
 @pytest.mark.parametrize(
     ("url", "model"),
     [
-        ("/v1/me", api_models.Me),
-        ("/v1/cases/cas_01JF3Q8Z7K2M4P6R8T0V2X4Z6B", api_models.CaseDetail),
         ("/v1/actions/act_01JF3QD4E6G8J0K2M4N6P8R0S2", api_models.Action),
-        ("/v1/policies/2026-11-28.1", api_models.Policy),
         ("/v1/ingest/batches/bat_01JF3Q5V7X9Z1B3D5F7H9K1M3P", api_models.Batch),
         ("/v1/customers/cus_01JF2A7M3N5P7Q9R1S3T5V7W9X", api_models.CustomerDetail),
     ],
 )
 def test_stub_bodies_match_generated_models(url: str, model: type) -> None:
-    model.model_validate(client.get(url).json())
+    model.model_validate(client.get(url, headers=_auth("admin")).json())

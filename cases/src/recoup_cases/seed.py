@@ -1,4 +1,4 @@
-"""Seed the case store with the demo's personas, customers, facts and live policy.
+"""Seed the case store with the demo's personas, customers, facts, live policy and cases.
 
     uv run python -m recoup_cases.seed
 
@@ -15,9 +15,13 @@ from sqlalchemy.orm import Session
 from recoup_shared import api_models
 
 from . import seed_data as data
+from .audit import record_audit
 from .db import TENANT_ID, create_schema, get_engine, session_factory
 from .ids import new_id
 from .models import (
+    AuditEvent,
+    Case,
+    CaseTimelineEntry,
     Customer,
     CustomerFact,
     CustomerIdentity,
@@ -25,15 +29,22 @@ from .models import (
     PolicyVersion,
     User,
 )
+from .problems import new_request_id
 
 
 def _seed_users(session: Session) -> None:
+    """Personas and other users. Existing rows are brought in line with `seed_data`, so a
+    scope change there (e.g. a new one for a service) reaches an already-seeded database."""
     rows = [{**p, "persona": key} for key, p in data.PERSONAS.items()]
     rows += [{**u, "persona": None} for u in data.OTHER_USERS]
     for row in rows:
         api_models.Me.model_validate(row)
-        if session.get(User, row["id"]) is None:
+        user = session.get(User, row["id"])
+        if user is None:
             session.add(User(tenant_id=TENANT_ID, **row))
+        else:
+            for field, value in row.items():
+                setattr(user, field, value)
 
 
 def _seed_policy(session: Session, now: datetime) -> None:
@@ -68,8 +79,10 @@ def _find_by_identity(session: Session, source: str, id_type: str, external_id: 
     )
 
 
-def _seed_customers(session: Session, now: datetime) -> None:
+def _seed_customers(session: Session, now: datetime) -> dict[str, Customer]:
+    """Customers, identities and facts. Returns the customers by seed key."""
     created = now.replace(microsecond=0) - timedelta(days=200)
+    by_key: dict[str, Customer] = {}
     for c in data.CUSTOMERS:
         stripe = _find_by_identity(session, "stripe", "customer", c.stripe)
         if stripe is not None:
@@ -89,6 +102,9 @@ def _seed_customers(session: Session, now: datetime) -> None:
                 )
             )
             session.flush()
+        customer = session.get(Customer, customer_id)
+        assert customer is not None
+        by_key[c.key] = customer
 
         for idn in data.identities_for(c):
             if _find_by_identity(session, idn["source"], idn["id_type"], idn["external_id"]):
@@ -121,6 +137,106 @@ def _seed_customers(session: Session, now: datetime) -> None:
                     **fact,
                 )
             )
+    return by_key
+
+
+def _seed_cases(session: Session, customers: dict[str, Customer], now: datetime) -> None:
+    """The mock's sample cases and their timelines. Skips cases that already exist."""
+    for s in data.CASES:
+        exists = session.scalar(
+            select(Case.id).where(
+                Case.tenant_id == TENANT_ID,
+                Case.provider == "stripe",
+                Case.invoice_id == s.invoice,
+            )
+        )
+        if exists:
+            continue
+        customer = customers[s.customer]
+        opened = now - timedelta(days=s.age_days)
+        next_step = (
+            {
+                "type": s.next.type,
+                "at": (now + timedelta(hours=s.next.in_hours)).isoformat(),
+                "description": s.next.description,
+            }
+            if s.next
+            else None
+        )
+        row = {
+            "id": new_id("cas", opened),
+            "kind": s.kind,
+            "provider": "stripe",
+            "invoice_id": s.invoice,
+            "amount_due": s.amount,
+            "currency": "usd",
+            "state": s.state,
+            "mode": s.mode,
+            "suspension_reason": s.reason,
+            "access_stage": s.access,
+            "resolution": s.resolution,
+            "owner_id": customer.account_owner_id,
+            "next_step": next_step,
+            "attempt_count": s.attempts,
+            "flags": list(s.flags),
+            "policy_version": data.LIVE_POLICY_VERSION,
+            "holdout": s.holdout,
+            "workflow_id": f"recovery-stripe-{s.invoice}",
+            "version": 3,
+            "created_at": opened,
+            "updated_at": opened + timedelta(hours=2),
+            "resolved_at": opened + timedelta(days=3) if s.state == "resolved" else None,
+        }
+        api_models.Case.model_validate(
+            {
+                **row,
+                "customer": {
+                    "id": customer.id,
+                    "display_name": customer.display_name,
+                    "segment": customer.segment,
+                    "status": customer.status,
+                },
+            }
+        )
+        session.add(Case(tenant_id=TENANT_ID, customer_id=customer.id, **row))
+        session.flush()
+        for entry in data.timeline_for(s, opened, customer.account_owner_id, customer.segment):
+            entry = {"id": new_id("tle", entry["at"]), "case_id": row["id"], **entry}
+            api_models.TimelineEntry.model_validate(entry)
+            session.add(CaseTimelineEntry(tenant_id=TENANT_ID, **entry))
+
+
+def _seed_audit(session: Session) -> None:
+    """An audit row for publishing the live policy, so the log starts with a real change."""
+    policy = session.get(
+        PolicyVersion, {"tenant_id": TENANT_ID, "version": data.LIVE_POLICY_VERSION}
+    )
+    if policy is None or policy.published_at is None:
+        return
+    exists = session.scalar(
+        select(AuditEvent.id).where(
+            AuditEvent.tenant_id == TENANT_ID,
+            AuditEvent.action == "policy.publish",
+            AuditEvent.target_id == policy.version,
+        )
+    )
+    if exists:
+        return
+    admin = next(p for p in data.PERSONAS.values() if p["id"] == data.POLICY_PUBLISHED_BY)
+    record_audit(
+        session,
+        actor=api_models.Actor(
+            type=api_models.ActorType.user, id=admin["id"], display_name=admin["display_name"]
+        ),
+        client_id="ops-console",
+        action="policy.publish",
+        target_type="policy",
+        target_id=policy.version,
+        request_id=new_request_id(),
+        before={"status": "draft"},
+        after={"status": "live"},
+        at=policy.published_at,
+    )
 
 
 def _seed_mapping_rules(session: Session) -> None:
@@ -145,8 +261,10 @@ def seed(engine: Engine | None = None, now: datetime | None = None) -> dict[str,
     with session_factory(engine).begin() as session:
         _seed_users(session)
         _seed_policy(session, now)
-        _seed_customers(session, now)
+        customers = _seed_customers(session, now)
         _seed_mapping_rules(session)
+        _seed_cases(session, customers, now)
+        _seed_audit(session)
     with session_factory(engine)() as session:
         return {
             model.__tablename__: session.scalar(select(func.count()).select_from(model)) or 0
@@ -157,6 +275,9 @@ def seed(engine: Engine | None = None, now: datetime | None = None) -> dict[str,
                 CustomerFact,
                 PolicyVersion,
                 MappingRule,
+                Case,
+                CaseTimelineEntry,
+                AuditEvent,
             )
         }
 

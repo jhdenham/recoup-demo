@@ -76,11 +76,13 @@ PERSONAS: dict[str, dict[str, Any]] = {
         "scopes": ["internal:events"],
         "owner_scoped": False,
     },
+    # The worker reads snapshots and writes state (internal:state) and evaluates the case's
+    # pinned policy (policies:read).
     "worker": {
         "id": "svc_worker",
         "display_name": "Recovery worker",
         "role": "service",
-        "scopes": ["internal:state"],
+        "scopes": ["internal:state", "policies:read"],
         "owner_scoped": False,
     },
 }
@@ -327,3 +329,295 @@ MAPPING_RULES: list[dict[str, Any]] = [
         "active": True,
     },
 ]
+
+
+# ── Cases (the mock's `caseSeeds`) ──
+@dataclass(frozen=True)
+class NextStepSeed:
+    type: str
+    in_hours: float
+    description: str
+
+
+@dataclass(frozen=True)
+class CaseSeed:
+    customer: str  # CustomerSeed.key
+    kind: str
+    amount: int  # minor units, USD
+    age_days: float
+    state: str
+    mode: str | None
+    access: str
+    attempts: int
+    invoice: str
+    reason: str | None = None
+    resolution: str | None = None
+    next: NextStepSeed | None = None
+    flags: tuple[str, ...] = ()
+    holdout: bool = False
+
+
+# Northwind's seeded case uses the contract's example invoice. The live demo's webhooks
+# should use a different invoice, or they land on this case (which has no workflow).
+CASES: list[CaseSeed] = [
+    CaseSeed(
+        "northwind",
+        "failed_payment",
+        1_200_000,
+        1.2,
+        "active",
+        "suspended",
+        "full",
+        1,
+        "in_1QXyZ2NwAnLy7ix",
+        reason="owner_outreach",
+        next=NextStepSeed("owner_reminder", 50, "Remind Dana if no outreach is logged"),
+        flags=("high_value",),
+    ),
+    CaseSeed(
+        "brightline",
+        "overdue_invoice",
+        340_000,
+        6,
+        "active",
+        "delegated",
+        "full",
+        2,
+        "in_1QXb81BrHl22kd",
+        next=NextStepSeed("provider_retry", 20, "Stripe Smart Retry #3"),
+        flags=("high_value",),
+    ),
+    CaseSeed(
+        "quillon",
+        "failed_payment",
+        125_000,
+        3,
+        "active",
+        "suspended",
+        "full",
+        1,
+        "in_1QXc11QuSw91ab",
+        reason="support_pause",
+        next=NextStepSeed(
+            "resume_collection", 96, "Resume when the billing ticket closes, or in 4 days"
+        ),
+        flags=("open_billing_ticket",),
+    ),
+    CaseSeed(
+        "marlow",
+        "failed_payment",
+        89_000,
+        0.3,
+        "active",
+        "delegated",
+        "full",
+        1,
+        "in_1QXd52MaFn40cc",
+        next=NextStepSeed("provider_retry", 40, "Stripe Smart Retry #2"),
+    ),
+    CaseSeed(
+        "halcyon",
+        "failed_payment",
+        580_000,
+        8,
+        "active",
+        "suspended",
+        "full",
+        3,
+        "in_1QXe90HaLg55zz",
+        reason="support_pause",
+        next=NextStepSeed("resume_collection", 30, "Pause ends; resume in managed mode"),
+        flags=("open_billing_ticket", "high_value"),
+    ),
+    CaseSeed(
+        "orbital",
+        "dispute",
+        2_200_000,
+        4,
+        "active",
+        "suspended",
+        "full",
+        0,
+        "in_1QXf33OrFr08qq",
+        reason="dispute",
+        next=NextStepSeed("close", 24 * 9, "Dispute response due in the Stripe dashboard"),
+        flags=("high_value",),
+    ),
+    CaseSeed(
+        "fernway",
+        "failed_payment",
+        4_900,
+        2,
+        "active",
+        "delegated",
+        "full",
+        2,
+        "in_1QXg71FeSt31mm",
+        next=NextStepSeed("provider_retry", 26, "Stripe Smart Retry #3"),
+    ),
+    CaseSeed(
+        "copperleaf",
+        "failed_payment",
+        9_900,
+        9,
+        "active",
+        "managed",
+        "read_only",
+        4,
+        "in_1QXh02CoBk77pp",
+        next=NextStepSeed("access_downgrade", 24 * 12, "Lock access on day 21"),
+        flags=("hard_decline",),
+    ),
+    CaseSeed(
+        "acme",
+        "failed_payment",
+        48_000,
+        0.8,
+        "active",
+        "delegated",
+        "full",
+        1,
+        "in_1QXi44AcLb00zz",
+        next=NextStepSeed("provider_retry", 30, "Stripe Smart Retry #2 (cautious default policy)"),
+        flags=("provisional_customer",),
+    ),
+    CaseSeed(
+        "juniper",
+        "failed_payment",
+        2_900,
+        5,
+        "resolved",
+        None,
+        "full",
+        2,
+        "in_1QXj18JuLb12tt",
+        resolution="recovered",
+    ),
+    CaseSeed(
+        "pinecrest",
+        "failed_payment",
+        7_900,
+        26,
+        "resolved",
+        None,
+        "locked",
+        4,
+        "in_1QXk77PiDn64rr",
+        resolution="account_suspended",
+        holdout=True,
+    ),
+]
+
+SYSTEM_ACTOR = {"type": "workflow", "id": "recovery-worker", "display_name": "Recovery workflow"}
+POLICY_ACTOR = {
+    "type": "policy",
+    "id": LIVE_POLICY_VERSION,
+    "display_name": f"Policy {LIVE_POLICY_VERSION}",
+}
+GATEWAY_ACTOR = {"type": "service", "id": "svc_gateway", "display_name": "Event gateway"}
+
+OWNER_NAMES: dict[str, str] = {
+    u["id"]: u["display_name"]
+    for u in [*PERSONAS.values(), *OTHER_USERS]
+    if u["role"] == "account_owner"
+}
+
+
+def timeline_for(
+    s: CaseSeed, opened: datetime, owner_id: str | None, segment: str
+) -> list[dict[str, Any]]:
+    """Timeline rows (without IDs or case ID) for a seeded case, as the mock builds them."""
+    rows: list[dict[str, Any]] = []
+
+    def t(at: datetime, type_: str, summary: str, actor: dict, data: dict | None = None) -> None:
+        rows.append({"at": at, "type": type_, "summary": summary, "actor": actor, "data": data})
+
+    second = timedelta(seconds=1)
+    if s.kind == "dispute":
+        event, summary = "dispute_opened", "Chargeback opened in Stripe (product_not_received)"
+    elif s.kind == "overdue_invoice":
+        event, summary = "invoice_overdue", "Invoice 15 days past due"
+    else:
+        event, summary = "payment_failed", "Card payment failed: insufficient_funds"
+    t(opened, event, summary, GATEWAY_ACTOR)
+    holdout = " (holdout)" if s.holdout else ""
+    t(
+        opened + second,
+        "case_opened",
+        f"Case opened under policy {LIVE_POLICY_VERSION}{holdout}",
+        SYSTEM_ACTOR,
+    )
+    start_mode = "suspended" if s.reason == "owner_outreach" else (s.mode or "delegated")
+    because = f" ({s.reason.replace('_', ' ')})" if s.reason else ""
+    t(
+        opened + 2 * second,
+        "mode_changed",
+        f"Mode set to {start_mode}{because}",
+        POLICY_ACTOR,
+        {"mode": start_mode},
+    )
+    if owner_id and segment != "self_serve":
+        t(
+            opened + timedelta(minutes=1),
+            "owner_alerted",
+            f"{OWNER_NAMES.get(owner_id, owner_id)} alerted in Slack and a CRM task was created",
+            SYSTEM_ACTOR,
+        )
+    if "open_billing_ticket" in s.flags:
+        t(
+            opened + timedelta(seconds=90),
+            "action_recorded",
+            "Collection paused: open billing ticket",
+            POLICY_ACTOR,
+        )
+    if "provisional_customer" in s.flags:
+        t(
+            opened + timedelta(milliseconds=1500),
+            "case_opened",
+            "No customer matched cus_Qx99ZzUnknown; opened under a provisional customer",
+            SYSTEM_ACTOR,
+        )
+    if s.mode in ("delegated", "managed"):
+        t(
+            opened + timedelta(hours=12),
+            "notice_sent",
+            "Payment failed email sent with card update link",
+            SYSTEM_ACTOR,
+        )
+    if s.access in ("read_only", "locked"):
+        t(
+            opened + timedelta(days=7),
+            "access_changed",
+            "Access set to read-only (day 7)",
+            POLICY_ACTOR,
+            {"access_stage": "read_only"},
+        )
+    if s.access == "locked":
+        t(
+            opened + timedelta(days=21),
+            "access_changed",
+            "Access locked (day 21)",
+            POLICY_ACTOR,
+            {"access_stage": "locked"},
+        )
+    if s.resolution == "recovered":
+        t(
+            opened + timedelta(days=3),
+            "payment_succeeded",
+            "Payment succeeded on retry #2",
+            GATEWAY_ACTOR,
+        )
+        t(
+            opened + timedelta(days=3) + second,
+            "case_resolved",
+            "Case resolved: recovered",
+            SYSTEM_ACTOR,
+        )
+    if s.resolution == "account_suspended":
+        t(
+            opened + timedelta(days=3),
+            "case_resolved",
+            "Case resolved: account suspended after final notice",
+            SYSTEM_ACTOR,
+        )
+    return rows

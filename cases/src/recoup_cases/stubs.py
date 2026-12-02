@@ -11,13 +11,14 @@ already has a route is skipped, so real handlers always win.
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 import yaml
 from fastapi import FastAPI, Request, Response
+from fastapi.params import Depends
 from fastapi.routing import APIRoute
 
 from recoup_shared.settings import Settings
@@ -200,18 +201,36 @@ def _stub_endpoint(status: int, body: Any | None) -> Callable[[Request], Any]:
     return endpoint
 
 
-def _existing_routes(app: FastAPI) -> set[tuple[str, str]]:
-    routes: set[tuple[str, str]] = set()
-    for route in app.router.routes:
+def _route_keys(routes: list[Any], prefix: str = "") -> set[tuple[str, str]]:
+    keys: set[tuple[str, str]] = set()
+    for route in routes:
+        # FastAPI keeps an included router as one entry wrapping the original router.
+        included = getattr(route, "original_router", None)
+        if included is not None:
+            context = getattr(route, "include_context", None)
+            keys |= _route_keys(included.routes, prefix + getattr(context, "prefix", ""))
+            continue
         path = getattr(route, "path", None)
-        methods = getattr(route, "methods", None) or set()
-        for method in methods:
-            routes.add((path, method.upper()))
-    return routes
+        for method in getattr(route, "methods", None) or set():
+            keys.add((prefix + path, method.upper()))
+    return keys
 
 
-def register_stub_routes(app: FastAPI, spec: Spec) -> list[str]:
+def _existing_routes(app: FastAPI) -> set[tuple[str, str]]:
+    return _route_keys(app.router.routes)
+
+
+def _is_secured(spec: Spec, operation: dict[str, Any]) -> bool:
+    return bool(operation.get("security", spec.get("security", [])))
+
+
+def register_stub_routes(
+    app: FastAPI, spec: Spec, dependencies: Sequence[Depends] | None = None
+) -> list[str]:
     """Add a fallback route for every spec operation the app doesn't handle yet.
+
+    `dependencies` (the auth check) are attached to every operation that has a `security`
+    requirement, so stubs enforce the same scopes the real handlers will.
 
     Returns the operation IDs that were stubbed (or answered 501).
     """
@@ -234,6 +253,7 @@ def register_stub_routes(app: FastAPI, spec: Spec) -> list[str]:
                     methods=[method.upper()],
                     name=f"stub:{operation_id}",
                     include_in_schema=False,
+                    dependencies=list(dependencies or ()) if _is_secured(spec, operation) else None,
                 )
             )
             added.append(operation_id)

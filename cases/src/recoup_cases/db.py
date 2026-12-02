@@ -4,8 +4,11 @@ Prototype trade-offs: synchronous SQLAlchemy, `metadata.create_all()` on startup
 instead of migrations, and one fixed tenant.
 """
 
+from collections.abc import Iterator
 from functools import lru_cache
+from typing import Annotated
 
+from fastapi import Depends
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -34,3 +37,17 @@ def create_schema(engine: Engine | None = None) -> None:
     from . import models  # noqa: F401  (registers the tables on Base.metadata)
 
     Base.metadata.create_all(engine or get_engine())
+
+
+@lru_cache
+def _sessions() -> sessionmaker[Session]:
+    return session_factory()
+
+
+def get_session() -> Iterator[Session]:
+    """FastAPI dependency: one session per request, committed if the handler succeeds."""
+    with _sessions().begin() as session:
+        yield session
+
+
+SessionDep = Annotated[Session, Depends(get_session)]

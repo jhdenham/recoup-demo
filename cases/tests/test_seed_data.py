@@ -20,8 +20,16 @@ def test_personas_match_the_mock() -> None:
 
 def test_service_personas() -> None:
     assert data.PERSONAS["gateway"]["scopes"] == ["internal:events"]
-    assert data.PERSONAS["worker"]["scopes"] == ["internal:state"]
+    # The worker also evaluates the case's pinned policy (POST /v1/policies/evaluate).
+    assert data.PERSONAS["worker"]["scopes"] == ["internal:state", "policies:read"]
     assert {data.PERSONAS[k]["role"] for k in ("gateway", "worker")} == {"service"}
+
+
+def test_cases_match_the_mock() -> None:
+    mock_invoices = re.findall(r'invoice: "(in_\w+)"', MOCK_SEED)
+    assert [s.invoice for s in data.CASES] == mock_invoices
+    keys = {c.key for c in data.CUSTOMERS}
+    assert all(s.customer in keys for s in data.CASES)
 
 
 def test_customers_match_the_mock() -> None:
