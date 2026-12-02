@@ -1,4 +1,4 @@
-# Recovery Ops Console
+# Recoup ops console
 
 The ops console for the revenue recovery prototype. It is a Next.js 16 app (App Router, Server
 Components, Server Actions, Tailwind 4) and the first client of the Case API.

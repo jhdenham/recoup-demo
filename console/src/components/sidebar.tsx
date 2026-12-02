@@ -15,8 +15,7 @@ function Shell({ children }: { children: React.ReactNode }) {
   return (
     <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 bg-white">
       <div className="border-b border-slate-100 px-4 py-4">
-        <p className="text-sm font-semibold tracking-tight">Recovery Ops</p>
-        <p className="text-xs text-slate-500">Failed payments, owned and audited</p>
+        <p className="text-xl font-bold tracking-tight text-slate-900">Recoup</p>
       </div>
       {children}
     </aside>

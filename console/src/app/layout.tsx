@@ -4,7 +4,7 @@ import "./globals.css";
 import { Sidebar, SidebarSkeleton } from "@/components/sidebar";
 
 export const metadata: Metadata = {
-  title: { default: "Recovery Ops Console", template: "%s · Recovery Ops" },
+  title: { default: "Recoup", template: "%s · Recoup" },
   description: "Ops console for failed-payment recovery cases",
 };
 
