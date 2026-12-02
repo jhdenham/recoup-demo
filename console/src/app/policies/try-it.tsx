@@ -11,7 +11,9 @@ export function TryIt({ version, customers }: { version: string; customers: { id
   const d = state.decision;
   return (
     <div className="space-y-3">
-      <p className="text-sm text-slate-600">See what this version would do for a customer, without touching any case.</p>
+      <p className="text-sm text-slate-600">
+        See what this version would do for a customer, without touching any case.
+      </p>
       <form onSubmit={submitWithoutReset(action)} className="space-y-2">
         <label className="block">
           <span className={label}>Customer</span>

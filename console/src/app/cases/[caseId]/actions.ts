@@ -19,7 +19,12 @@ export async function takeAction(caseId: string, _prev: FormState, form: FormDat
       break;
     case "log_outcome": {
       const outcome = str(form, "outcome") as Schemas["LogOutcomeAction"]["outcome"];
-      body = { type, reason, outcome, ...(outcome === "promise_to_pay" && { promise_date: str(form, "promise_date") }) };
+      body = {
+        type,
+        reason,
+        outcome,
+        ...(outcome === "promise_to_pay" && { promise_date: str(form, "promise_date") }),
+      };
       break;
     }
     case "pause":
@@ -56,10 +61,18 @@ export async function takeAction(caseId: string, _prev: FormState, form: FormDat
   };
 }
 
-export async function decideRecommendation(caseId: string, recommendationId: string, decision: "accepted" | "overridden", form: FormData) {
+export async function decideRecommendation(
+  caseId: string,
+  recommendationId: string,
+  decision: "accepted" | "overridden",
+  form: FormData,
+) {
   const client = await api();
   await client.POST("/v1/cases/{case_id}/recommendations/{recommendation_id}/decision", {
-    params: { path: { case_id: caseId, recommendation_id: recommendationId }, header: { "Idempotency-Key": String(form.get("idempotency_key")) } },
+    params: {
+      path: { case_id: caseId, recommendation_id: recommendationId },
+      header: { "Idempotency-Key": String(form.get("idempotency_key")) },
+    },
     body: { decision },
   });
   refresh();

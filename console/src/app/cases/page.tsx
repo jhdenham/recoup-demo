@@ -34,7 +34,9 @@ export default async function CasesPage({ searchParams }: PageProps<"/cases">) {
   };
 
   const client = await api();
-  const { data, error, response } = await client.GET("/v1/cases", { params: { query } }).catch((e) => ({ data: undefined, error: e, response: undefined }));
+  const { data, error, response } = await client
+    .GET("/v1/cases", { params: { query } })
+    .catch((e) => ({ data: undefined, error: e, response: undefined }));
   const now = await requestTime();
   const params = (extra: Record<string, string | undefined>) => {
     const p = new URLSearchParams();
@@ -44,7 +46,10 @@ export default async function CasesPage({ searchParams }: PageProps<"/cases">) {
 
   return (
     <>
-      <PageHeader title="Cases" subtitle="Every failed payment, overdue invoice and dispute, with who owns it and what happens next." />
+      <PageHeader
+        title="Cases"
+        subtitle="Every failed payment, overdue invoice and dispute, with who owns it and what happens next."
+      />
       <div className="mb-3 flex flex-wrap items-center gap-1 border-b border-slate-200">
         {VIEWS.map((v) => (
           <Link
@@ -103,7 +108,9 @@ export default async function CasesPage({ searchParams }: PageProps<"/cases">) {
                     {c.next_step ? (
                       <>
                         <span className="text-slate-800">{c.next_step.description}</span>
-                        {c.next_step.at && <span className="ml-1 text-xs text-slate-500">{relative(c.next_step.at, now)}</span>}
+                        {c.next_step.at && (
+                          <span className="ml-1 text-xs text-slate-500">{relative(c.next_step.at, now)}</span>
+                        )}
                       </>
                     ) : (
                       <span className="text-slate-400">—</span>
@@ -117,8 +124,18 @@ export default async function CasesPage({ searchParams }: PageProps<"/cases">) {
           {data.data.length === 0 && <Empty>No cases match these filters.</Empty>}
           {(data.has_more || get("cursor")) && (
             <div className="flex justify-between border-t border-slate-100 px-3 py-2 text-sm">
-              {get("cursor") ? <Link className="text-blue-700 hover:underline" href={params({ cursor: undefined })}>← First page</Link> : <span />}
-              {data.has_more && data.next_cursor && <Link className="text-blue-700 hover:underline" href={params({ cursor: data.next_cursor })}>Next page →</Link>}
+              {get("cursor") ? (
+                <Link className="text-blue-700 hover:underline" href={params({ cursor: undefined })}>
+                  ← First page
+                </Link>
+              ) : (
+                <span />
+              )}
+              {data.has_more && data.next_cursor && (
+                <Link className="text-blue-700 hover:underline" href={params({ cursor: data.next_cursor })}>
+                  Next page →
+                </Link>
+              )}
             </div>
           )}
         </div>

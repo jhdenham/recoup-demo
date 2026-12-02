@@ -15,7 +15,9 @@ export default async function WebhooksPage({ searchParams }: PageProps<"/webhook
   if (!subs.data) return <ProblemCard problem={asProblem(subs.error, subs.response)} />;
   const selected = subs.data.data.find((s) => s.id === sp.sub) ?? subs.data.data[0];
   const deliveries = selected
-    ? await client.GET("/v1/webhook-subscriptions/{subscription_id}/deliveries", { params: { path: { subscription_id: selected.id }, query: { limit: 50 } } })
+    ? await client.GET("/v1/webhook-subscriptions/{subscription_id}/deliveries", {
+        params: { path: { subscription_id: selected.id }, query: { limit: 50 } },
+      })
     : undefined;
   const now = await requestTime();
 
@@ -33,9 +35,12 @@ export default async function WebhooksPage({ searchParams }: PageProps<"/webhook
             ) : (
               <ul className="divide-y divide-slate-100">
                 {subs.data.data.map((s) => (
-                  <li key={s.id} className={`flex flex-wrap items-start justify-between gap-3 py-3 ${s.id === selected?.id ? "" : "opacity-80"}`}>
+                  <li
+                    key={s.id}
+                    className={`flex flex-wrap items-start justify-between gap-3 py-3 ${s.id === selected?.id ? "" : "opacity-80"}`}
+                  >
                     <div className="min-w-0">
-                      <Link href={`?sub=${s.id}`} className="break-all font-mono text-sm font-medium hover:underline">
+                      <Link href={`?sub=${s.id}`} className="font-mono text-sm font-medium break-all hover:underline">
                         {s.url}
                       </Link>
                       {s.description && <p className="text-sm text-slate-600">{s.description}</p>}
@@ -60,7 +65,13 @@ export default async function WebhooksPage({ searchParams }: PageProps<"/webhook
           </Card>
 
           {selected && (
-            <Card title={<>Deliveries to <span className="font-mono font-normal">{new URL(selected.url).host}</span></>}>
+            <Card
+              title={
+                <>
+                  Deliveries to <span className="font-mono font-normal">{new URL(selected.url).host}</span>
+                </>
+              }
+            >
               {!deliveries?.data ? (
                 <ProblemCard problem={asProblem(deliveries?.error, deliveries?.response)} />
               ) : deliveries.data.data.length === 0 ? (
@@ -85,11 +96,18 @@ export default async function WebhooksPage({ searchParams }: PageProps<"/webhook
                           <span className="block font-mono text-[11px] text-slate-500">{d.event_id}</span>
                         </td>
                         <td className={td}>
-                          <Badge tone={d.status === "succeeded" ? "green" : d.status === "failed" ? "red" : "amber"}>{d.status}</Badge>
+                          <Badge tone={d.status === "succeeded" ? "green" : d.status === "failed" ? "red" : "amber"}>
+                            {d.status}
+                          </Badge>
                         </td>
-                        <td className={`${td} text-xs`}>{d.last_response_status ?? "—"}{d.last_error && <span className="block text-rose-700">{d.last_error}</span>}</td>
+                        <td className={`${td} text-xs`}>
+                          {d.last_response_status ?? "—"}
+                          {d.last_error && <span className="block text-rose-700">{d.last_error}</span>}
+                        </td>
                         <td className={`${td} tabular-nums`}>{d.attempts}</td>
-                        <td className={`${td} text-slate-500`} title={dateTime(d.created_at)}>{relative(d.created_at, now)}</td>
+                        <td className={`${td} text-slate-500`} title={dateTime(d.created_at)}>
+                          {relative(d.created_at, now)}
+                        </td>
                         <td className={td}>
                           {d.status === "failed" && (
                             <form action={redeliver.bind(null, d.id)}>

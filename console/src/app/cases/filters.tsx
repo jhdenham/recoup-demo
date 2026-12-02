@@ -5,9 +5,33 @@ import { useTransition } from "react";
 import { inputBase } from "@/components/ui";
 
 const selects = [
-  { name: "mode", label: "Any mode", options: [["delegated", "Delegated"], ["managed", "Managed"], ["suspended", "Suspended"]] },
-  { name: "kind", label: "Any kind", options: [["failed_payment", "Failed payment"], ["overdue_invoice", "Overdue invoice"], ["dispute", "Dispute"]] },
-  { name: "segment", label: "Any segment", options: [["self_serve", "Self-serve"], ["managed", "Managed"], ["enterprise", "Enterprise"]] },
+  {
+    name: "mode",
+    label: "Any mode",
+    options: [
+      ["delegated", "Delegated"],
+      ["managed", "Managed"],
+      ["suspended", "Suspended"],
+    ],
+  },
+  {
+    name: "kind",
+    label: "Any kind",
+    options: [
+      ["failed_payment", "Failed payment"],
+      ["overdue_invoice", "Overdue invoice"],
+      ["dispute", "Dispute"],
+    ],
+  },
+  {
+    name: "segment",
+    label: "Any segment",
+    options: [
+      ["self_serve", "Self-serve"],
+      ["managed", "Managed"],
+      ["enterprise", "Enterprise"],
+    ],
+  },
 ] as const;
 
 export function CaseFilters() {
@@ -35,7 +59,12 @@ export function CaseFilters() {
         className={`${inputBase} w-72`}
       />
       {selects.map((s) => (
-        <select key={s.name} value={params.get(s.name) ?? ""} onChange={(e) => set(s.name, e.target.value)} className={inputBase}>
+        <select
+          key={s.name}
+          value={params.get(s.name) ?? ""}
+          onChange={(e) => set(s.name, e.target.value)}
+          className={inputBase}
+        >
           <option value="">{s.label}</option>
           {s.options.map(([v, l]) => (
             <option key={v} value={v}>

@@ -13,7 +13,9 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
   const path = { params: { path: { case_id: caseId } } };
   const [detail, timeline, actions, recs] = await Promise.all([
     client.GET("/v1/cases/{case_id}", path),
-    client.GET("/v1/cases/{case_id}/timeline", { params: { path: { case_id: caseId }, query: { order: "desc", limit: 100 } } }),
+    client.GET("/v1/cases/{case_id}/timeline", {
+      params: { path: { case_id: caseId }, query: { order: "desc", limit: 100 } },
+    }),
     client.GET("/v1/cases/{case_id}/actions", path),
     client.GET("/v1/cases/{case_id}/recommendations", path),
   ]);
@@ -41,7 +43,8 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
             <StateBadge state={c.state} resolution={c.resolution} />
           </div>
           <p className="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-500">
-            <SegmentLabel segment={c.customer.segment} /> · Owner {owner} · <span className="font-mono text-xs">{c.id}</span>
+            <SegmentLabel segment={c.customer.segment} /> · Owner {owner} ·{" "}
+            <span className="font-mono text-xs">{c.id}</span>
           </p>
         </div>
         <div className="text-right">
@@ -79,8 +82,19 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
                       "None"
                     ),
                   ],
-                  ["Policy", <span key="p" className="font-mono text-xs">{c.policy_version}{c.holdout && " · holdout"}</span>],
-                  ["Workflow", <span key="w" className="font-mono text-xs break-all">{c.workflow_id}</span>],
+                  [
+                    "Policy",
+                    <span key="p" className="font-mono text-xs">
+                      {c.policy_version}
+                      {c.holdout && " · holdout"}
+                    </span>,
+                  ],
+                  [
+                    "Workflow",
+                    <span key="w" className="font-mono text-xs break-all">
+                      {c.workflow_id}
+                    </span>,
+                  ],
                   ["Live status", c.live ? "From workflow query" : "From case store (Temporal unreachable)"],
                 ]}
               />
@@ -100,7 +114,9 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
               <ol className="relative space-y-4 border-l border-slate-200 pl-5">
                 {timeline.data.data.map((t) => (
                   <li key={t.id} className="relative">
-                    <span className={`absolute -left-[26px] top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-white ${dotColor(t.type)}`} />
+                    <span
+                      className={`absolute top-1.5 -left-[26px] h-2.5 w-2.5 rounded-full ring-4 ring-white ${dotColor(t.type)}`}
+                    />
                     <p className="text-sm text-slate-900">{t.summary}</p>
                     <p className="text-xs text-slate-500">
                       {dateTime(t.at)} · {t.actor.display_name ?? t.actor.id} · {humanize(t.type)}
@@ -119,12 +135,20 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
             <ActionPanel caseId={c.id} allowed={c.allowed_actions} />
           </Card>
 
-          <Card title={<span className="flex items-center gap-2">AI suggestion <StatusTag status="stubbed" /></span>}>
+          <Card
+            title={
+              <span className="flex items-center gap-2">
+                AI suggestion <StatusTag status="stubbed" />
+              </span>
+            }
+          >
             {recs.data?.data.length ? (
               recs.data.data.map((r) => (
                 <div key={r.id} className="space-y-2 text-sm">
                   <p className="font-medium">
-                    {r.suggestion.route_to === "account_owner" ? "Route to the account owner" : humanize(r.suggestion.route_to ?? "automation")}
+                    {r.suggestion.route_to === "account_owner"
+                      ? "Route to the account owner"
+                      : humanize(r.suggestion.route_to ?? "automation")}
                     {r.suggestion.grace_days === 0 && ", no extra grace"}
                     {r.suggestion.mode && `, keep ${r.suggestion.mode}`}
                   </p>
@@ -134,7 +158,8 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
                     ))}
                   </ul>
                   <p className="text-xs text-slate-500">
-                    Facts as of {dateTime(r.facts_as_of)} · {r.within_policy_limits ? "within policy limits" : "outside policy limits"} · advisory only
+                    Facts as of {dateTime(r.facts_as_of)} ·{" "}
+                    {r.within_policy_limits ? "within policy limits" : "outside policy limits"} · advisory only
                   </p>
                   {r.decision ? (
                     <Badge tone={r.decision === "accepted" ? "green" : "gray"}>{humanize(r.decision)}</Badge>
@@ -155,11 +180,14 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
                   <li key={a.id} className="py-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium">{humanize(a.type)}</span>
-                      <Badge tone={a.status === "applied" ? "green" : a.status === "accepted" ? "blue" : "red"}>{a.status}</Badge>
+                      <Badge tone={a.status === "applied" ? "green" : a.status === "accepted" ? "blue" : "red"}>
+                        {a.status}
+                      </Badge>
                     </div>
                     <p className="text-slate-600">“{a.reason}”</p>
                     <p className="text-xs text-slate-500">
-                      {a.actor.display_name} · {relative(a.created_at, now)} · <span className="font-mono">{a.temporal_ref}</span>
+                      {a.actor.display_name} · {relative(a.created_at, now)} ·{" "}
+                      <span className="font-mono">{a.temporal_ref}</span>
                     </p>
                   </li>
                 ))}
@@ -186,7 +214,8 @@ const OWNERS: Record<string, string> = { usr_owner_dana: "Dana Ortiz", usr_owner
 const ownerName = (id: string) => OWNERS[id] ?? id;
 
 function dotColor(type: string) {
-  if (type.startsWith("payment_failed") || type.startsWith("dispute") || type === "invoice_overdue") return "bg-rose-500";
+  if (type.startsWith("payment_failed") || type.startsWith("dispute") || type === "invoice_overdue")
+    return "bg-rose-500";
   if (type === "payment_succeeded" || type === "case_resolved") return "bg-emerald-500";
   if (type === "action_recorded" || type === "customer_linked") return "bg-blue-500";
   if (type === "mode_changed" || type === "access_changed") return "bg-amber-500";

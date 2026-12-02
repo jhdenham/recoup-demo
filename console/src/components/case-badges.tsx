@@ -4,7 +4,13 @@ import { Badge } from "./ui";
 
 type S = components["schemas"];
 
-export function ModeBadge({ mode, reason }: { mode?: S["RecoveryMode"] | null; reason?: S["SuspensionReason"] | null }) {
+export function ModeBadge({
+  mode,
+  reason,
+}: {
+  mode?: S["RecoveryMode"] | null;
+  reason?: S["SuspensionReason"] | null;
+}) {
   if (!mode) return <span className="text-slate-400">—</span>;
   const tone = mode === "delegated" ? "blue" : mode === "managed" ? "violet" : "amber";
   return (
@@ -21,12 +27,17 @@ export function AccessBadge({ stage }: { stage: S["AccessStage"] }) {
 }
 
 export function StateBadge({ state, resolution }: { state: S["CaseState"]; resolution?: S["Resolution"] | null }) {
-  if (state === "resolved") return <Badge tone={resolution === "recovered" ? "green" : "gray"}>{humanize(resolution ?? "resolved")}</Badge>;
+  if (state === "resolved")
+    return <Badge tone={resolution === "recovered" ? "green" : "gray"}>{humanize(resolution ?? "resolved")}</Badge>;
   if (state === "pending_start") return <Badge>Pending start</Badge>;
   return <Badge tone="teal">Active</Badge>;
 }
 
-const kindLabel: Record<S["CaseKind"], string> = { failed_payment: "Failed payment", overdue_invoice: "Overdue invoice", dispute: "Dispute" };
+const kindLabel: Record<S["CaseKind"], string> = {
+  failed_payment: "Failed payment",
+  overdue_invoice: "Overdue invoice",
+  dispute: "Dispute",
+};
 export function KindBadge({ kind }: { kind: S["CaseKind"] }) {
   return <Badge tone={kind === "dispute" ? "red" : "gray"}>{kindLabel[kind]}</Badge>;
 }

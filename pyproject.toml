@@ -34,6 +34,13 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+src = ["cases/src", "gateway/src", "worker/src", "shared/src", "deploy"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["recoup_cases", "recoup_gateway", "recoup_worker", "recoup_shared", "combined"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

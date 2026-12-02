@@ -96,6 +96,16 @@ pnpm dev:all        # mock Case API on :4010 + console on :3000
 See [`console/README.md`](console/README.md) for details. Setup for the demo
 scenarios will be added as they are built.
 
+## Development
+
+```sh
+uv run ruff format . && uv run ruff check .   # Python: format, lint
+uv run pytest                                  # Python tests
+cd console && pnpm format && pnpm lint && pnpm typecheck   # console
+```
+
+CI runs the same checks on every push and pull request.
+
 ## Status
 
 - `openapi.yaml`: full draft of the Case API contract.

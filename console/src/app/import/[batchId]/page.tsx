@@ -9,7 +9,11 @@ import { CommitButton } from "./commit-button";
 export default async function BatchPage({ params }: PageProps<"/import/[batchId]">) {
   const { batchId } = await params;
   const client = await api();
-  const { data: b, error, response } = await client.GET("/v1/ingest/batches/{batch_id}", { params: { path: { batch_id: batchId } } });
+  const {
+    data: b,
+    error,
+    response,
+  } = await client.GET("/v1/ingest/batches/{batch_id}", { params: { path: { batch_id: batchId } } });
   if (!b) return <ProblemCard problem={asProblem(error, response)} />;
   const working = b.status === "validating" || b.status === "committing";
   const valid = b.rows_matched + b.rows_unmatched;
@@ -21,10 +25,19 @@ export default async function BatchPage({ params }: PageProps<"/import/[batchId]
       </Link>
       <PageHeader
         title={b.filename ?? b.id}
-        subtitle={<span className="flex items-center gap-2">Batch <span className="font-mono text-xs">{b.id}</span> <BatchStatus status={b.status} /></span>}
+        subtitle={
+          <span className="flex items-center gap-2">
+            Batch <span className="font-mono text-xs">{b.id}</span> <BatchStatus status={b.status} />
+          </span>
+        }
         actions={b.status === "dry_run_ready" ? <CommitButton batchId={b.id} /> : null}
       />
-      {working && <AutoRefresh everyMs={1000} label={b.status === "validating" ? "Import workflow is validating rows…" : "Saving rows…"} />}
+      {working && (
+        <AutoRefresh
+          everyMs={1000}
+          label={b.status === "validating" ? "Import workflow is validating rows…" : "Saving rows…"}
+        />
+      )}
 
       <div className="mb-4 grid gap-3 sm:grid-cols-4">
         <Stat label="Rows" value={b.rows_in} />
@@ -63,7 +76,12 @@ export default async function BatchPage({ params }: PageProps<"/import/[batchId]
             items={[
               ["Match rate", valid ? `${Math.round((b.match_rate ?? 0) * 100)}%` : "—"],
               ["Mode", b.dry_run ? "Dry run, nothing saved yet" : "Saved"],
-              ["Workflow", <span key="w" className="font-mono text-xs break-all">{b.workflow_id}</span>],
+              [
+                "Workflow",
+                <span key="w" className="font-mono text-xs break-all">
+                  {b.workflow_id}
+                </span>,
+              ],
               ["Uploaded by", b.created_by?.display_name ?? b.created_by?.id ?? "—"],
               ["Uploaded", dateTime(b.created_at)],
               ["Committed", b.committed_at ? dateTime(b.committed_at) : "—"],
@@ -81,7 +99,14 @@ export default async function BatchPage({ params }: PageProps<"/import/[batchId]
 }
 
 function Stat({ label, value, tone }: { label: string; value: number; tone?: "green" | "amber" | "red" }) {
-  const color = tone === "green" ? "text-emerald-700" : tone === "amber" ? "text-amber-700" : tone === "red" ? "text-rose-700" : "text-slate-900";
+  const color =
+    tone === "green"
+      ? "text-emerald-700"
+      : tone === "amber"
+        ? "text-amber-700"
+        : tone === "red"
+          ? "text-rose-700"
+          : "text-slate-900";
   return (
     <div className="rounded-lg border border-slate-200 bg-white px-4 py-3">
       <p className={`text-2xl font-semibold tabular-nums ${color}`}>{value}</p>

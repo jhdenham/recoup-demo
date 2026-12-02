@@ -19,7 +19,13 @@ export function LinkForm({ unmatchedId, customers }: { unmatchedId: string; cust
   return (
     <form onSubmit={submitWithoutReset(action)} className="space-y-2">
       <input type="hidden" name="idempotency_key" value={key} />
-      <input type="search" placeholder="Find a customer" value={query} onChange={(e) => setQuery(e.target.value)} className={input} />
+      <input
+        type="search"
+        placeholder="Find a customer"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        className={input}
+      />
       <select name="customer_id" required className={input} size={Math.min(5, Math.max(2, shown.length))}>
         {shown.map((c) => (
           <option key={c.id} value={c.id}>
@@ -32,7 +38,14 @@ export function LinkForm({ unmatchedId, customers }: { unmatchedId: string; cust
         <button name="intent" value="link" className={btn.primary} disabled={pending}>
           Link to customer
         </button>
-        <button name="intent" value="ignore" formNoValidate className={btn.secondary} disabled={pending} title="Stubbed in the contract">
+        <button
+          name="intent"
+          value="ignore"
+          formNoValidate
+          className={btn.secondary}
+          disabled={pending}
+          title="Stubbed in the contract"
+        >
           Ignore
         </button>
       </div>

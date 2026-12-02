@@ -8,7 +8,10 @@ export type UploadState = { problem?: Problem };
 
 export async function uploadCsv(_prev: UploadState, form: FormData): Promise<UploadState> {
   const file = form.get("file");
-  if (!(file instanceof File) || file.size === 0) return { problem: { type: "about:blank", title: "Choose a CSV file", status: 400, code: "bad_request", request_id: "n/a" } };
+  if (!(file instanceof File) || file.size === 0)
+    return {
+      problem: { type: "about:blank", title: "Choose a CSV file", status: 400, code: "bad_request", request_id: "n/a" },
+    };
   const body = new FormData();
   body.set("file", file);
   body.set("dry_run", "true");

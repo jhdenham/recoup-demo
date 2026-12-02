@@ -21,7 +21,8 @@ export default async function ImportPage() {
         <Card title="Upload a roster CSV">
           <UploadForm />
           <p className="mt-4 text-xs text-slate-500">
-            Columns: external_id, source, display_name, segment, account_owner_email, stripe_customer_id, open_billing_ticket, ticket_url.{" "}
+            Columns: external_id, source, display_name, segment, account_owner_email, stripe_customer_id,
+            open_billing_ticket, ticket_url.{" "}
             <a href="/sample-roster.csv" download className="text-blue-700 hover:underline">
               Download the sample
             </a>
@@ -55,7 +56,9 @@ export default async function ImportPage() {
                       <BatchStatus status={b.status} />
                     </td>
                     <td className={`${td} text-right tabular-nums`}>{b.rows_in}</td>
-                    <td className={`${td} text-right tabular-nums`}>{b.match_rate !== undefined ? `${Math.round(b.match_rate * 100)}%` : "—"}</td>
+                    <td className={`${td} text-right tabular-nums`}>
+                      {b.match_rate !== undefined ? `${Math.round(b.match_rate * 100)}%` : "—"}
+                    </td>
                     <td className={`${td} text-slate-500`}>{relative(b.created_at, now)}</td>
                   </tr>
                 ))}
@@ -69,6 +72,7 @@ export default async function ImportPage() {
 }
 
 export function BatchStatus({ status }: { status: string }) {
-  const tone = status === "committed" ? "green" : status === "dry_run_ready" ? "blue" : status === "failed" ? "red" : "amber";
+  const tone =
+    status === "committed" ? "green" : status === "dry_run_ready" ? "blue" : status === "failed" ? "red" : "amber";
   return <Badge tone={tone}>{status === "dry_run_ready" ? "Dry run ready" : humanize(status)}</Badge>;
 }

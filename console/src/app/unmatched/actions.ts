@@ -13,7 +13,10 @@ export async function linkRecord(unmatchedId: string, _prev: LinkState, form: Fo
   const { error, response } =
     intent === "ignore"
       ? await client.POST("/v1/unmatched/{unmatched_id}/ignore", {
-          params: { path: { unmatched_id: unmatchedId }, header: { "Idempotency-Key": `${key["Idempotency-Key"]}-ignore` } },
+          params: {
+            path: { unmatched_id: unmatchedId },
+            header: { "Idempotency-Key": `${key["Idempotency-Key"]}-ignore` },
+          },
           body: { reason: reason ?? "" },
         })
       : await client.POST("/v1/unmatched/{unmatched_id}/link", {

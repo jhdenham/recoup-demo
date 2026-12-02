@@ -43,7 +43,9 @@ export default async function UnmatchedPage({ searchParams }: PageProps<"/unmatc
         <ProblemCard problem={asProblem(records.error, records.response)} />
       ) : records.data.data.length === 0 ? (
         <Card>
-          <Empty>{status === "open" ? "Nothing waiting. Every record matched a customer." : `No ${status} records.`}</Empty>
+          <Empty>
+            {status === "open" ? "Nothing waiting. Every record matched a customer." : `No ${status} records.`}
+          </Empty>
         </Card>
       ) : (
         <div className="space-y-3">
@@ -71,7 +73,8 @@ export default async function UnmatchedPage({ searchParams }: PageProps<"/unmatc
                       <Link href={`/cases/${u.case_id}`} className="text-blue-700 hover:underline">
                         a case
                       </Link>{" "}
-                      under a provisional customer with the cautious default policy, so recovery isn&apos;t waiting on this.
+                      under a provisional customer with the cautious default policy, so recovery isn&apos;t waiting on
+                      this.
                     </p>
                   )}
                 </div>
@@ -88,7 +91,14 @@ export default async function UnmatchedPage({ searchParams }: PageProps<"/unmatc
         </div>
       )}
 
-      <Card title={<span className="flex items-center gap-2">Mapping rules <StatusTag status="stubbed" /></span>} className="mt-6">
+      <Card
+        title={
+          <span className="flex items-center gap-2">
+            Mapping rules <StatusTag status="stubbed" />
+          </span>
+        }
+        className="mt-6"
+      >
         {rules.data ? (
           <table className="w-full">
             <thead>
@@ -113,7 +123,9 @@ export default async function UnmatchedPage({ searchParams }: PageProps<"/unmatc
         ) : (
           <ProblemCard problem={asProblem(rules.error, rules.response)} />
         )}
-        <p className="mt-3 text-xs text-slate-500">Exact identity match first, then these rules in priority order, then this queue.</p>
+        <p className="mt-3 text-xs text-slate-500">
+          Exact identity match first, then these rules in priority order, then this queue.
+        </p>
       </Card>
     </>
   );

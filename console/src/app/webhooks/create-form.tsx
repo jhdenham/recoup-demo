@@ -5,7 +5,15 @@ import { btn, input, label, ProblemCard } from "@/components/ui";
 import { submitWithoutReset } from "@/components/use-submit";
 import { createSubscription, type CreateState } from "./actions";
 
-const EVENTS = ["case.opened", "case.mode_changed", "case.access_changed", "case.action_recorded", "case.owner_assigned", "case.resolved", "customer.unmatched"];
+const EVENTS = [
+  "case.opened",
+  "case.mode_changed",
+  "case.access_changed",
+  "case.action_recorded",
+  "case.owner_assigned",
+  "case.resolved",
+  "customer.unmatched",
+];
 
 export function CreateForm() {
   const [key, setKey] = useState(() => crypto.randomUUID());
@@ -33,7 +41,8 @@ export function CreateForm() {
           <div className="grid grid-cols-1 gap-1">
             {EVENTS.map((e) => (
               <label key={e} className="flex items-center gap-2 text-sm">
-                <input type="checkbox" name="events" value={e} defaultChecked={e.startsWith("case.")} /> <span className="font-mono text-xs">{e}</span>
+                <input type="checkbox" name="events" value={e} defaultChecked={e.startsWith("case.")} />{" "}
+                <span className="font-mono text-xs">{e}</span>
               </label>
             ))}
           </div>
@@ -46,7 +55,7 @@ export function CreateForm() {
       {state.secret && (
         <div className="rounded-md bg-amber-50 p-3 text-sm text-amber-900">
           <p className="font-medium">Signing secret for {state.url}</p>
-          <p className="mt-1 break-all font-mono text-xs">{state.secret}</p>
+          <p className="mt-1 font-mono text-xs break-all">{state.secret}</p>
           <p className="mt-1 text-xs">Shown once. Store it in the receiver to verify signatures.</p>
         </div>
       )}

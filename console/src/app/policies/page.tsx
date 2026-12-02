@@ -12,7 +12,10 @@ export default async function PoliciesPage({ searchParams }: PageProps<"/policie
   const client = await api();
   const list = await client.GET("/v1/policies");
   if (!list.data) return <ProblemCard problem={asProblem(list.error, list.response)} />;
-  const version = (typeof sp.version === "string" && sp.version) || list.data.data.find((p) => p.status === "live")?.version || list.data.data[0].version;
+  const version =
+    (typeof sp.version === "string" && sp.version) ||
+    list.data.data.find((p) => p.status === "live")?.version ||
+    list.data.data[0].version;
   const [policy, customers] = await Promise.all([
     client.GET("/v1/policies/{version}", { params: { path: { version } } }),
     client.GET("/v1/customers", { params: { query: { limit: 100 } } }),
@@ -45,7 +48,16 @@ export default async function PoliciesPage({ searchParams }: PageProps<"/policie
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
-        <Card title={<>Rules in {p.version}{p.published_at && <span className="font-normal text-slate-500"> · published {date(p.published_at)}</span>}</>}>
+        <Card
+          title={
+            <>
+              Rules in {p.version}
+              {p.published_at && (
+                <span className="font-normal text-slate-500"> · published {date(p.published_at)}</span>
+              )}
+            </>
+          }
+        >
           {p.notes && <p className="mb-3 text-sm text-slate-600">{p.notes}</p>}
           <div className="overflow-x-auto">
             <table className="w-full">
@@ -69,7 +81,9 @@ export default async function PoliciesPage({ searchParams }: PageProps<"/policie
                     <tr key={seg}>
                       <td className={`${td} font-medium`}>
                         {seg === "self_serve" ? "Self-serve" : humanize(seg)}
-                        {p.default_segment === seg && <span className="block text-xs font-normal text-slate-500">default for provisional</span>}
+                        {p.default_segment === seg && (
+                          <span className="block text-xs font-normal text-slate-500">default for provisional</span>
+                        )}
                       </td>
                       <td className={td}>
                         <ModeBadge mode={r.start_mode} />
@@ -77,22 +91,32 @@ export default async function PoliciesPage({ searchParams }: PageProps<"/policie
                       <td className={`${td} text-right tabular-nums`}>{r.grace_days}d</td>
                       <td className={`${td} tabular-nums`}>{r.retry_schedule_days?.join(", ") || "—"}</td>
                       <td className={`${td} text-xs`}>
-                        {r.access_stages.map((a) => `${a.stage === "read_only" ? "read-only" : a.stage} day ${a.after_days}`).join(", ")}
+                        {r.access_stages
+                          .map((a) => `${a.stage === "read_only" ? "read-only" : a.stage} day ${a.after_days}`)
+                          .join(", ")}
                       </td>
                       <td className={td}>{r.owner_outreach ? `Yes, remind after ${r.owner_silence_days}d` : "No"}</td>
                       <td className={`${td} text-right tabular-nums`}>{r.max_promise_days}d</td>
-                      <td className={`${td} text-right tabular-nums`}>{r.high_value_threshold ? money(r.high_value_threshold) : "—"}</td>
+                      <td className={`${td} text-right tabular-nums`}>
+                        {r.high_value_threshold ? money(r.high_value_threshold) : "—"}
+                      </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
-          <p className="mt-3 text-xs text-slate-500">Access is never reduced while a case is suspended for a dispute, a promise to pay or owner outreach.</p>
+          <p className="mt-3 text-xs text-slate-500">
+            Access is never reduced while a case is suspended for a dispute, a promise to pay or owner outreach.
+          </p>
         </Card>
 
         <Card title="Try it">
-          <TryIt key={version} version={version} customers={(customers.data?.data ?? []).map((c) => ({ id: c.id, name: c.display_name }))} />
+          <TryIt
+            key={version}
+            version={version}
+            customers={(customers.data?.data ?? []).map((c) => ({ id: c.id, name: c.display_name }))}
+          />
         </Card>
       </div>
     </>
