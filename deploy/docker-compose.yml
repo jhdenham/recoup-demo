@@ -1,5 +1,7 @@
 # Local dependencies for development: Postgres.
 # Temporal runs from the Temporal CLI instead (deploy/temporal-dev.sh).
+name: recoup
+
 services:
   postgres:
     image: postgres:16
