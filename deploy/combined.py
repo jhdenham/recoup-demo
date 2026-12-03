@@ -36,6 +36,15 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
 
 
-app = FastAPI(title="Recoup (combined)", lifespan=lifespan)
+# No docs of its own: this app only mounts the other two, so its spec would be empty. With
+# them off, /docs and /openapi.json fall through to the Case API mounted at "/", and the
+# gateway's are at /gateway/docs.
+app = FastAPI(
+    title="Recoup (combined)",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 app.mount("/gateway", gateway_app)
 app.mount("/", cases_app)

@@ -119,3 +119,13 @@ def test_bad_signature_creates_nothing(
     )
     assert response.status_code == 400
     assert _cases(seeded, invoice_id) == 0
+
+
+def test_docs_are_the_case_apis_and_the_gateways() -> None:
+    # No `with`: the docs don't need the lifespan (or a database).
+    client = TestClient(combined.app)
+    spec = client.get("/openapi.json").json()
+    assert "/v1/cases" in spec["paths"]  # the Case API's, not the empty combined app's
+    assert client.get("/docs").status_code == 200
+    gateway = client.get("/gateway/openapi.json").json()
+    assert "/webhooks/{provider}" in gateway["paths"]
