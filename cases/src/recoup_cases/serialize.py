@@ -6,7 +6,15 @@ from sqlalchemy.orm import Session
 from recoup_shared import api_models
 
 from .db import TENANT_ID
-from .models import Action, Case, CaseTimelineEntry, Customer, CustomerFact, PolicyVersion
+from .models import (
+    Action,
+    Case,
+    CaseTimelineEntry,
+    Customer,
+    CustomerFact,
+    CustomerIdentity,
+    PolicyVersion,
+)
 
 
 def customer_ref(c: Customer) -> api_models.CustomerRef:
@@ -89,6 +97,20 @@ def timeline_entry(row: CaseTimelineEntry) -> api_models.TimelineEntry:
             "summary": row.summary,
             "actor": row.actor,
             "data": row.data,
+        }
+    )
+
+
+def identity_model(row: CustomerIdentity) -> api_models.Identity:
+    return api_models.Identity.model_validate(
+        {
+            "id": row.id,
+            "customer_id": row.customer_id,
+            "source": row.source,
+            "id_type": row.id_type,
+            "external_id": row.external_id,
+            "linked_by": row.linked_by,
+            "batch_id": row.batch_id,
         }
     )
 

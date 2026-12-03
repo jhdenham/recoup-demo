@@ -157,6 +157,13 @@ def visible_cases(stmt: Select, user: Principal) -> Select:
     return stmt
 
 
+def visible_customers(stmt: Select, user: Principal) -> Select:
+    """Limit a query over `customers` to the ones the caller may see."""
+    if user.owner_scoped:
+        stmt = stmt.where(Customer.account_owner_id == user.id)
+    return stmt
+
+
 def can_see_case(user: Principal, case: Case) -> bool:
     return not user.owner_scoped or case.owner_id == user.id
 

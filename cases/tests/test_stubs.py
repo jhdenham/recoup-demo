@@ -211,7 +211,7 @@ def test_validation_error_is_a_problem() -> None:
     ("url", "model"),
     [
         ("/v1/ingest/batches/bat_01JF3Q5V7X9Z1B3D5F7H9K1M3P", api_models.Batch),
-        ("/v1/customers/cus_01JF2A7M3N5P7Q9R1S3T5V7W9X", api_models.CustomerDetail),
+        ("/v1/metrics/recovery", api_models.RecoveryMetrics),
     ],
 )
 def test_stub_bodies_match_generated_models(url: str, model: type) -> None:
