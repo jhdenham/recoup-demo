@@ -86,17 +86,18 @@ uv run uvicorn recoup_gateway.main:app --port 8001 --reload
 uv run python -m recoup_worker           # Temporal worker
 ```
 
-Ops console (Next.js), against a stateful mock of the Case API until the real
-one is built:
+Ops console (Next.js). It reads `API_BASE_URL` from `console/.env.local`: set it to
+`http://localhost:8000` for the real Case API, or run it against the stateful mock:
 
 ```sh
 cd console
 pnpm install
-pnpm dev:all        # mock Case API on :4010 + console on :3000
+pnpm dev            # console on :3000, against API_BASE_URL
+pnpm dev:all        # or: mock Case API on :4010 + console on :3000
 ```
 
-See [`console/README.md`](console/README.md) for details. Setup for the demo
-scenarios will be added as they are built.
+See [`console/README.md`](console/README.md) for details, and
+[`docs/demo.md`](docs/demo.md) to set up and run the demo end to end.
 
 ## Development
 
@@ -124,9 +125,18 @@ time. Errors are RFC 9457 problem details, and every response carries `X-Request
 
 ## Status
 
-- `openapi.yaml`: full draft of the Case API contract.
-- `console/`: demo screens built, running against a mock API generated from the contract.
-- `cases/`, `gateway/`, `worker/`: scaffolded; implementation in progress.
+The main demo path runs end to end: the gateway verifies and forwards Stripe webhooks, the Case
+API opens cases and starts workflows, the recovery workflow handles owner and support actions
+(including promise to pay with a durable timer), and the console runs against the real API.
+Customer data ingest through the Direct API, with facts, derived flags and the snapshot, is built
+too.
+
+Still in progress: CSV import with the unmatched queue, the assessment and recommendation from the
+snapshot, policy drafts and publishing, and outbound case webhooks. Contract operations not yet
+built return stubbed or `501` responses (see each operation's `x-status` in `openapi.yaml`).
+
+The full table is in
+[docs/assumptions-and-next-steps.md](docs/assumptions-and-next-steps.md#prototype-status).
 
 ## License
 

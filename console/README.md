@@ -16,7 +16,9 @@ pnpm dev:all                # mock Case API on :4010 + console on :3000
 
 Open http://localhost:3000. Switch persona at the bottom left. API docs are at http://localhost:4010/docs.
 
-When the real FastAPI service is running, point `API_BASE_URL` at it and stop the mock. Nothing else changes.
+To use the real Case API instead, start it (see the [root README](../README.md#getting-started)), set
+`API_BASE_URL=http://localhost:8000` in `.env.local` and run `pnpm dev` without the mock. Nothing else
+changes. The mock stays useful for console work without Postgres or Temporal running.
 
 ## How it's put together
 
