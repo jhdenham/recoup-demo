@@ -50,6 +50,8 @@ known-first-party = ["recoup_cases", "recoup_gateway", "recoup_worker", "recoup_
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 addopts = "--import-mode=importlib"
+# So tests can import the combined entrypoint (deploy/combined.py).
+pythonpath = ["deploy"]
 
 # Pydantic models generated from the contract. Regenerate with: uv run datamodel-codegen
 [tool.datamodel-codegen]

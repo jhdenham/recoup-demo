@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     demo_day_seconds: float = 86400.0
     # Slack incoming webhook for owner alerts; blank means timeline only.
     slack_webhook_url: str = ""
+    # The gateway's bearer token for the Case API (prototype auth: `dev-<persona>`).
+    gateway_api_token: str = "dev-gateway"
+    # Signing secret for Stripe webhooks; blank means the gateway rejects every Stripe event.
     stripe_webhook_secret: str = ""
     # Path to the Case API contract; blank means openapi.yaml at the repository root.
     openapi_path: str = ""
