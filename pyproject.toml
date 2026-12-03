@@ -45,13 +45,13 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 "shared/src/recoup_shared/api_models.py" = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["recoup_cases", "recoup_gateway", "recoup_worker", "recoup_shared", "combined"]
+known-first-party = ["recoup_cases", "recoup_gateway", "recoup_worker", "recoup_shared", "combined", "webhooks"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 addopts = "--import-mode=importlib"
-# So tests can import the combined entrypoint (deploy/combined.py).
-pythonpath = ["deploy"]
+# So tests can import the combined entrypoint (deploy/combined.py) and the demo script.
+pythonpath = ["deploy", "demo"]
 
 # Pydantic models generated from the contract. Regenerate with: uv run datamodel-codegen
 [tool.datamodel-codegen]

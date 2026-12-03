@@ -23,3 +23,6 @@ console/dist/
 .idea/
 .vscode/
 .temporal/
+
+# Demo script state (last event, invoice and case)
+demo/.state.json

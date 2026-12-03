@@ -2,3 +2,65 @@
 
 Webhook fixtures, a sample CSV customer roster, and scripts for the demo
 scenarios. All data here is fake and for test-mode accounts only.
+
+## Demo webhooks: `webhooks.py`
+
+Sends the demo story's Stripe-style webhooks, signed the way Stripe signs them,
+plus the owner's promise to pay. It needs only `uv` (it uses the workspace's
+Python and `httpx`), so there is nothing else to install.
+
+### Before you start
+
+1. Copy `.env.example` to `.env` if you haven't already. It sets
+   `STRIPE_WEBHOOK_SECRET=whsec_local_demo`, which the gateway verifies with and
+   this script signs with.
+2. Run the stack (see the root `README.md`): Postgres, Temporal
+   (`./deploy/temporal-dev.sh`), the Case API and gateway, and the worker
+   (`uv run python -m recoup_worker`). Seed the database first
+   (`uv run python -m recoup_cases.seed`).
+
+The story uses the seeded hero customer, Northwind Traders
+(`cus_Qx81NwAnLy7ix`, owned by Dana Ortiz).
+
+### Steps
+
+Run these from the repository root:
+
+```sh
+uv run demo/webhooks.py payment-failed      # 01: opens a case for Northwind ($12,000)
+uv run demo/webhooks.py replay              # 02: same event ID again → "duplicate"
+uv run demo/webhooks.py promise-to-pay      # 03: Dana logs a promise to pay (backup for the console)
+uv run demo/webhooks.py payment-succeeded   # 04: resolves the case as recovered
+uv run demo/webhooks.py status              # the case's state, mode, access and resolution
+```
+
+Or run all four in order, waiting for the workflow between steps:
+
+```sh
+uv run demo/webhooks.py story
+```
+
+- Each webhook gets a fresh event ID and `created` time and is signed over the
+  exact bytes sent. Signatures are only valid for 5 minutes.
+- Everything can be rerun as often as you like on the same database: each
+  `payment-failed` (and so each `story`) starts a new story on a fresh invoice,
+  which opens a new case. The later steps follow that invoice and case, which
+  are kept with the last event in `demo/.state.json` (gitignored). `reset`
+  forgets them.
+- `--print-curl` (on `payment-failed`, `replay` and `payment-succeeded`) prints
+  a signed `curl` command instead of sending, for anyone who wants to see or
+  replay the raw request.
+
+### Settings
+
+| Variable | Default | |
+| --- | --- | --- |
+| `DEMO_GATEWAY_URL` | `http://localhost:8001` | Use `http://localhost:8000/gateway` with `deploy/combined.py` |
+| `CASE_API_BASE_URL` | `http://localhost:8000` | Also read from `.env` |
+| `STRIPE_WEBHOOK_SECRET` | from `.env` | Must match the gateway's |
+| `DEMO_INVOICE_ID` | a fresh one per story | Pins the invoice (then a rerun lands on the existing case) |
+| `DEMO_CUSTOMER_ID` | `cus_Qx81NwAnLy7ix` | The hero customer |
+| `DEMO_AMOUNT_DUE` | `1200000` | In cents |
+
+The payloads come from `fixtures/` and look like real test-mode Stripe invoice
+events.

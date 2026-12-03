@@ -1,0 +1,37 @@
+{
+  "id": "evt_1QYb7kNwAnLy7ixPf001",
+  "object": "event",
+  "api_version": "2024-06-20",
+  "created": 1764720000,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": { "id": null, "idempotency_key": null },
+  "type": "invoice.payment_failed",
+  "data": {
+    "object": {
+      "id": "in_1QYb7kNwAnLy7ix",
+      "object": "invoice",
+      "account_country": "US",
+      "amount_due": 1200000,
+      "amount_paid": 0,
+      "amount_remaining": 1200000,
+      "attempt_count": 1,
+      "attempted": true,
+      "billing_reason": "subscription_cycle",
+      "collection_method": "charge_automatically",
+      "currency": "usd",
+      "customer": "cus_Qx81NwAnLy7ix",
+      "customer_email": "ap@northwind.example",
+      "customer_name": "Northwind Traders",
+      "hosted_invoice_url": "https://invoice.stripe.com/i/acct_test/test_demo",
+      "livemode": false,
+      "metadata": {},
+      "next_payment_attempt": 1764979200,
+      "number": "NWT-0042",
+      "paid": false,
+      "status": "open",
+      "subscription": "sub_1PZx4aNwAnLy7ix",
+      "total": 1200000
+    }
+  }
+}
