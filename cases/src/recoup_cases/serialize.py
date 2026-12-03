@@ -15,6 +15,7 @@ from .models import (
     CustomerIdentity,
     IngestBatch,
     PolicyVersion,
+    Recommendation,
 )
 
 
@@ -191,6 +192,26 @@ def action_model(row: Action) -> api_models.Action:
             "result": row.result,
             "actor": row.actor,
             "temporal_ref": row.temporal_ref,
+            "created_at": row.created_at,
+        }
+    )
+
+
+def recommendation_model(row: Recommendation) -> api_models.Recommendation:
+    return api_models.Recommendation.model_validate(
+        {
+            "id": row.id,
+            "case_id": row.case_id,
+            "suggestion": row.suggestion,
+            "reasons": row.reasons or [],
+            "facts_as_of": row.facts_as_of,
+            "snapshot_hash": row.snapshot_hash,
+            "policy_version": row.policy_version,
+            "model": row.generated_by,
+            "within_policy_limits": row.within_policy_limits,
+            "decision": row.decision,
+            "decided_by": row.decided_by,
+            "decided_at": row.decided_at,
             "created_at": row.created_at,
         }
     )

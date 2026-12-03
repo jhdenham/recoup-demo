@@ -309,8 +309,8 @@ paths:
       summary: List AI recommendations for a case
       description: Advisory only. Each recommendation records the facts snapshot it used.
       tags: [Recommendations]
-      x-status: stubbed
-      x-badges: [{ name: Stubbed, color: orange }]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
       security: [{ oauth2: [cases:read] }]
       responses:
         '200':
@@ -338,6 +338,7 @@ paths:
                         facts_as_of: '2026-12-01T00:00:00Z'
                         snapshot_hash: sha256:9b1f0c4e
                         policy_version: '2026-11-28.1'
+                        model: rules
                         within_policy_limits: true
                         decision: null
                         decided_by: null
@@ -358,8 +359,8 @@ paths:
       summary: Accept or override a recommendation
       description: Records the person's decision for the accept/override metrics. Accepting does not act on its own; the person still takes the action.
       tags: [Recommendations]
-      x-status: stubbed
-      x-badges: [{ name: Stubbed, color: orange }]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
       security: [{ oauth2: [cases:act] }]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1497,8 +1498,8 @@ paths:
       operationId: storeRecommendation
       summary: AI activity stores a recommendation
       tags: [Internal]
-      x-status: stubbed
-      x-badges: [{ name: Stubbed, color: orange }]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
       security: [{ oauth2: [internal:state] }]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1513,6 +1514,30 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Recommendation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/internal/llm-calls:
+    post:
+      operationId: recordLlmCall
+      summary: Worker records one LLM call
+      description: One row per model call, failures included, for cost and latency reporting (`llm_calls`, queried with SQL). Never the prompt or the answer.
+      tags: [Internal]
+      x-status: built
+      x-badges: [{ name: Built, color: green }]
+      security: [{ oauth2: [internal:state] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LlmCallInput' }
+      responses:
+        '201':
+          description: Recorded.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LlmCall' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   # ─────────────────────────── Platform ───────────────────────────
@@ -2068,7 +2093,11 @@ components:
         facts_as_of: { type: string, format: date-time }
         snapshot_hash: { type: string }
         policy_version: { type: string }
-        within_policy_limits: { type: boolean }
+        model:
+          type: string
+          description: What produced it, `rules` or a model ID. A rules recommendation says in its reasons why the model wasn't used.
+          examples: [rules]
+        within_policy_limits: { type: boolean, description: Whether the suggestion stays within the pinned policy's terms (grace no longer than the segment's). Checked by the Case API. }
         decision: { type: [string, 'null'], enum: [accepted, overridden, null] }
         decided_by: { type: [string, 'null'] }
         decided_at: { type: [string, 'null'], format: date-time }
@@ -2083,6 +2112,38 @@ components:
         snapshot_hash: { type: string }
         policy_version: { type: string }
         model: { type: string }
+    LlmCallInput:
+      type: object
+      description: One model call. Cost is captured at call time from the prices then in effect, so it stays right when prices change; tokens are kept so it can be recomputed.
+      required: [purpose, provider, model, outcome, started_at, latency_ms]
+      properties:
+        purpose: { type: string, maxLength: 60, description: 'What the call was for, e.g. `case_assessment`.', examples: [case_assessment] }
+        provider: { type: string, maxLength: 40, examples: [openai] }
+        model: { type: string, maxLength: 100, examples: [gpt-6-luna] }
+        case_id: { oneOf: [{ $ref: '#/components/schemas/CaseId' }, { type: 'null' }] }
+        subject_ref: { type: [string, 'null'], maxLength: 200, description: 'What the call was about, e.g. the snapshot hash an assessment read.' }
+        outcome:
+          type: string
+          enum: [ok, rejected, timeout, refusal, invalid_output, error]
+          description: '`rejected`: the model answered but the caller''s checks refused the answer.'
+        error: { type: [string, 'null'], maxLength: 500 }
+        started_at: { type: string, format: date-time }
+        latency_ms: { type: integer, minimum: 0 }
+        input_tokens: { type: [integer, 'null'], minimum: 0 }
+        output_tokens: { type: [integer, 'null'], minimum: 0 }
+        provider_request_id: { type: [string, 'null'], maxLength: 200 }
+        input_price_micros_per_mtok: { type: [integer, 'null'], minimum: 0, description: Price per million input tokens at call time, in millionths of the currency unit. }
+        output_price_micros_per_mtok: { type: [integer, 'null'], minimum: 0 }
+        cost_micros: { type: [integer, 'null'], minimum: 0, description: Estimated cost in millionths of the currency unit; null if no price was configured. Ignores provider discounts such as cached input. }
+        currency: { type: [string, 'null'], examples: [usd] }
+    LlmCall:
+      allOf:
+        - $ref: '#/components/schemas/LlmCallInput'
+        - type: object
+          required: [id, created_at]
+          properties:
+            id: { type: string, pattern: '^llm_[0-9A-Z]{26}$' }
+            created_at: { type: string, format: date-time }
     Dispute:
       type: object
       required: [case_id, provider_dispute_id, reason, amount, currency, status, respond_by]

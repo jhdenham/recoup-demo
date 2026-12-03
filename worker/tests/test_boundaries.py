@@ -27,3 +27,21 @@ def test_worker_reads_no_database_settings_and_opens_no_ports() -> None:
     source = "\n".join(p.read_text() for p in SOURCE.glob("*.py"))
     for forbidden in ("database_url", "start_server", "serve(", ".bind(", "listen("):
         assert forbidden not in source, forbidden
+
+
+# Provider SDKs live behind the adapter layer (`recoup_worker.llm`), so models can be swapped.
+_LLM_SDKS = ("openai", "anthropic", "google.genai", "google.generativeai", "mistralai", "cohere")
+
+
+def test_llm_sdks_are_imported_only_by_the_adapter_layer() -> None:
+    adapters = SOURCE / "llm"
+    for path in SOURCE.rglob("*.py"):
+        if adapters in path.parents:
+            continue
+        for line in path.read_text().splitlines():
+            words = line.strip().split()
+            if len(words) >= 2 and words[0] in ("import", "from"):
+                module = words[1]
+                assert not any(module == s or module.startswith(f"{s}.") for s in _LLM_SDKS), (
+                    f"{path.relative_to(SOURCE)} imports {module}; go through recoup_worker.llm"
+                )

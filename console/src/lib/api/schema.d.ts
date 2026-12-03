@@ -859,6 +859,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/internal/llm-calls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Worker records one LLM call
+         * @description One row per model call, failures included, for cost and latency reporting (`llm_calls`, queried with SQL). Never the prompt or the answer.
+         */
+        post: operations["recordLlmCall"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me": {
         parameters: {
             query?: never;
@@ -1275,6 +1295,12 @@ export interface components {
             facts_as_of: string;
             snapshot_hash: string;
             policy_version: string;
+            /**
+             * @description What produced it, `rules` or a model ID. A rules recommendation says in its reasons why the model wasn't used.
+             * @example rules
+             */
+            model?: string;
+            /** @description Whether the suggestion stays within the pinned policy's terms (grace no longer than the segment's). Checked by the Case API. */
             within_policy_limits: boolean;
             /** @enum {string|null} */
             decision?: "accepted" | "overridden" | null;
@@ -1292,6 +1318,45 @@ export interface components {
             snapshot_hash: string;
             policy_version: string;
             model?: string;
+        };
+        /** @description One model call. Cost is captured at call time from the prices then in effect, so it stays right when prices change; tokens are kept so it can be recomputed. */
+        LlmCallInput: {
+            /**
+             * @description What the call was for, e.g. `case_assessment`.
+             * @example case_assessment
+             */
+            purpose: string;
+            /** @example openai */
+            provider: string;
+            /** @example gpt-6-luna */
+            model: string;
+            case_id?: components["schemas"]["CaseId"] | null;
+            /** @description What the call was about, e.g. the snapshot hash an assessment read. */
+            subject_ref?: string | null;
+            /**
+             * @description `rejected`: the model answered but the caller's checks refused the answer.
+             * @enum {string}
+             */
+            outcome: "ok" | "rejected" | "timeout" | "refusal" | "invalid_output" | "error";
+            error?: string | null;
+            /** Format: date-time */
+            started_at: string;
+            latency_ms: number;
+            input_tokens?: number | null;
+            output_tokens?: number | null;
+            provider_request_id?: string | null;
+            /** @description Price per million input tokens at call time */
+            input_price_micros_per_mtok?: number | null;
+            output_price_micros_per_mtok?: number | null;
+            /** @description Estimated cost in millionths of the currency unit; null if no price was configured. Ignores provider discounts such as cached input. */
+            cost_micros?: number | null;
+            /** @example usd */
+            currency?: string | null;
+        };
+        LlmCall: components["schemas"]["LlmCallInput"] & {
+            id: string;
+            /** Format: date-time */
+            created_at: string;
         };
         Dispute: {
             case_id: components["schemas"]["CaseId"];
@@ -3467,6 +3532,34 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Recommendation"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    recordLlmCall: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Unique per logical request, 8 to 255 characters. A UUID is fine. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LlmCallInput"];
+            };
+        };
+        responses: {
+            /** @description Recorded. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmCall"];
                 };
             };
             404: components["responses"]["NotFound"];

@@ -628,6 +628,7 @@ export function buildSeed(now = Date.now()) {
       facts_as_of: iso(now - 2 * DAY),
       snapshot_hash: "sha256:9b1f0c4e",
       policy_version: liveVersion,
+      model: "rules",
       within_policy_limits: true,
       decision: null,
       decided_by: null,

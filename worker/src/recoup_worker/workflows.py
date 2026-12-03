@@ -52,9 +52,14 @@ Owner actions:
 Customer facts: the Case API sends `facts_changed` after an ingest adds facts for the
 customer (it has already refreshed the case's `flags`). The workflow reads the snapshot
 again under its pinned policy and notes the new flags and snapshot hash on the timeline.
-Recovery doesn't change course on it yet: that is the assessment's job.
+Recovery doesn't change course on it: the assessment advises, a person decides.
 
-Not here yet: `write_off`, and the assessment.
+Assessment: when the case opens, and whenever the snapshot hash changes, the workflow asks
+`assess_case` for an advisory recommendation from the snapshot it just read and stores it
+with `store_recommendation` (keyed by run and snapshot hash). The workflow never acts on
+it, and a failed assessment never stops recovery: it is logged and skipped.
+
+Not here yet: `write_off`.
 """
 
 import asyncio
@@ -66,7 +71,7 @@ from typing import Any, NoReturn
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from recoup_shared.api_models import (
@@ -100,6 +105,9 @@ with workflow.unsafe.imports_passed_through():
 
 ACTIVITY_TIMEOUT = timedelta(seconds=30)
 ACTIVITY_RETRY = RetryPolicy(maximum_interval=timedelta(seconds=30))
+# The assessment is advisory: a few tries, then recovery carries on without it.
+ASSESS_TIMEOUT = timedelta(seconds=90)
+ASSESS_RETRY = RetryPolicy(maximum_interval=timedelta(seconds=10), maximum_attempts=3)
 
 # The case kind a first event opens (mirrors the Case API's intake).
 _KINDS = {
@@ -204,6 +212,7 @@ class RecoveryWorkflow:
         self._started_at: datetime | None = None
         self._day_seconds = 86400.0
         self._segment = ""
+        self._segment_policy: dict[str, Any] = {}  # the pinned terms, for the assessment
         self._max_promise_days = 0
         self._promise_date: date | None = None
         self._unwritten: list[Entry] = []  # changes made by an Update, for the main loop to write
@@ -412,6 +421,7 @@ class RecoveryWorkflow:
             RecoveryActivities.get_segment_policy, start.policy_version, decision.segment.value
         )
         segment_policy = SegmentPolicy.model_validate(terms["segment_policy"])
+        self._segment_policy = terms["segment_policy"]
         self._day_seconds = float(terms["day_seconds"])
         self._segment = decision.segment.value
         self._max_promise_days = segment_policy.max_promise_days
@@ -495,6 +505,7 @@ class RecoveryWorkflow:
             self._schedule_charges(after_day=-1)
 
         await self._write(timeline)
+        await self._assess(snapshot)
 
     # ── Events ──
 
@@ -532,6 +543,7 @@ class RecoveryWorkflow:
                 )
             ]
         )
+        await self._assess(snapshot)
 
     async def _handle(self, event: DomainEvent) -> None:
         if event.type == DomainEventType.payment_succeeded:
@@ -1053,6 +1065,33 @@ class RecoveryWorkflow:
             start_to_close_timeout=ACTIVITY_TIMEOUT,
             retry_policy=ACTIVITY_RETRY,
         )
+
+    async def _assess(self, snapshot: CustomerSnapshot) -> None:
+        """Ask for an advisory recommendation from `snapshot` and store it on the case.
+
+        Patched in, so workflows started before the assessment existed replay as they ran.
+        A failure is logged, never raised: recovery doesn't depend on advice.
+        """
+        if not workflow.patched("assess-case"):
+            return
+        case_id = self._start.case_id
+        try:
+            recommendation = await workflow.execute_activity_method(
+                RecoveryActivities.assess_case,
+                args=[case_id, snapshot.model_dump(mode="json"), self._segment_policy],
+                start_to_close_timeout=ASSESS_TIMEOUT,
+                retry_policy=ASSESS_RETRY,
+            )
+            # Keyed by run and snapshot: a retry replays, a new snapshot stores a new one.
+            key = f"{workflow.info().run_id}:rec:{snapshot.snapshot_hash}"
+            await workflow.execute_activity_method(
+                RecoveryActivities.store_recommendation,
+                args=[case_id, key, recommendation],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                retry_policy=ASSESS_RETRY,
+            )
+        except ActivityError as exc:
+            workflow.logger.warning("Assessment of %s skipped: %s", case_id, exc.cause or exc)
 
     async def _notify(self, text: str) -> list[str]:
         return await self._act(RecoveryActivities.notify_owner, self._start.case_id, text)

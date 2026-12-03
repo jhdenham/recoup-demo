@@ -58,6 +58,7 @@ erDiagram
     CUSTOMERS ||--o{ CASES : "has"
     CUSTOMERS |o--o{ CUSTOMERS : "merged into"
     CASES ||--o{ RECOMMENDATIONS : "gets"
+    CASES |o--o{ LLM_CALLS : "about"
     INGEST_BATCHES ||--o{ CUSTOMER_FACTS : "loaded"
     INGEST_BATCHES ||--o{ CUSTOMER_IDENTITIES : "loaded"
     INGEST_BATCHES ||--o{ UNMATCHED_RECORDS : "left"
@@ -136,6 +137,19 @@ erDiagram
         text decision "accepted, overridden"
         text decided_by
     }
+    LLM_CALLS {
+        text id PK
+        text purpose "case_assessment, ..."
+        text provider
+        text model
+        text case_id FK "nullable"
+        text subject_ref "e.g. snapshot_hash"
+        text outcome "ok, rejected, timeout, refusal, invalid_output, error"
+        int latency_ms
+        int input_tokens
+        int output_tokens
+        bigint cost_micros "at call time"
+    }
 ```
 
 | Table | Holds | Keys and rules |
@@ -148,6 +162,7 @@ erDiagram
 | `unmatched_records` | Records that matched no customer, with the keys tried. | A person links one, which writes a `manual` identity and replays it. |
 | `cases` | One row per failed invoice. | Unique on (provider, invoice_id). Pins `policy_version`. `version` guards the workflow's write-backs. |
 | `recommendations` | Each assessment of a case and what a person did with it. | `snapshot_hash` and `facts_as_of` show exactly what data it saw. |
+| `llm_calls` | Every model call, failures included: purpose, provider, model, outcome, latency, tokens, cost. | For cost and latency reporting with SQL. Cost is stored with the unit prices in effect at call time (per model from `LLM_PRICES_PER_MTOK`, in micros; a model with no price gets no cost, never a default), since prices change; tokens are kept to recompute it. Never the prompt or the answer. An assessment's call joins to its recommendation on `case_id` and `subject_ref` = `snapshot_hash`. |
 
 Every row carries `tenant_id` (the operating company). The prototype uses one
 fixed tenant; row-level security per tenant is designed, not built.
@@ -226,18 +241,33 @@ case's flags, adds a timeline entry if they changed, and sends the workflow a
 
 ## From snapshot to assessment
 
-The assessment (task in progress; see [assumptions-and-next-steps.md](assumptions-and-next-steps.md))
+The assessment (the worker's `assess_case` activity, `worker/src/recoup_worker/assessment.py`)
 reads the snapshot and suggests a treatment within policy limits, for example "no
-extra grace period: 3 late payments this year and usage down 42%".
+extra grace period: 3 late payments this year and usage down 42%". The workflow runs it
+when a case opens and whenever the snapshot hash changes, and stores the result through
+`POST /v1/internal/cases/{id}/recommendations`.
 
-- **Rules first.** A deterministic assessment always runs.
-- **LLM optional.** With an API key configured, a model gets the snapshot and nothing else, and must cite flags or facts in its
-  reasons. It never acts: a person or the policy decides.
+- **Rules first.** A deterministic assessment always exists. Each reason cites a flag's
+  reason with the date of the newest fact behind it.
+- **LLM optional, behind an adapter.** With `LLM_PROVIDER` and that provider's key set, a
+  model gets the snapshot, the segment's policy terms and the rules' answer, and nothing
+  else (no tools), and must cite dated facts in its reasons. The worker only reaches models
+  through `recoup_worker.llm` adapters, so providers and models can be swapped or compared.
+  It never acts: a person or the policy decides.
+- **Metered.** Every model call goes through `MeteredAdapter`, which records it in
+  `llm_calls` (outcome, latency, tokens and cost), including calls that failed or whose
+  answer our checks rejected, since those cost money too.
+- **Within policy.** A model answer with more grace than the segment's is rejected, and the
+  Case API checks every stored suggestion against the pinned policy itself
+  (`within_policy_limits`).
 - **Falls back to rules** when the snapshot is stale or missing key facts, or the
-  model errors, and the recommendation says so.
+  model errors, times out, refuses or answers outside the schema, and the first reason
+  says so ("Usage data is 6 days old (limit 3, …), so this uses rules only.").
 - **Traceable.** Each recommendation stores the `snapshot_hash`, `facts_as_of`,
   the model (or `rules`) and the policy version, plus the person's decision, so
-  acceptance and outcomes can be reviewed before AI is given a bigger role.
+  acceptance and outcomes can be reviewed before AI is given a bigger role. A decision
+  (`accepted` or `overridden`, once per recommendation) is on the timeline and in the
+  audit log.
 
 ## Decisions
 

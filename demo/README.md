@@ -72,6 +72,13 @@ uv run demo/webhooks.py ingest-ticket       # an open billing ticket: category, 
   `flags` are updated and its workflow gets a `facts_changed` signal. The
   workflow then writes a `facts_changed` entry with the new flags to the case
   timeline.
+- Each case also gets an advisory recommendation when it opens, and a new one
+  (with the new `snapshot_hash`) after each ingest that changes the snapshot:
+  `GET /v1/cases/<id>/recommendations`, or the "AI suggestion" card in the
+  console, where the owner can accept or override it. Without `LLM_PROVIDER`
+  and a key it uses rules and says so. For the stale-data case, run the story
+  for Orbital Freight, whose usage feed stopped:
+  `DEMO_CUSTOMER_ID=cus_Qx81OrFr08qq uv run demo/webhooks.py payment-failed`.
 - The facts appear on the customer's page in the console
   (`/customers/<id>`, linked from the case page).
 

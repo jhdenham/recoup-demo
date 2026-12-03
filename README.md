@@ -129,10 +129,12 @@ The main demo path runs end to end: the gateway verifies and forwards Stripe web
 API opens cases and starts workflows, the recovery workflow handles owner and support actions
 (including promise to pay with a durable timer), and the console runs against the real API.
 Customer data ingest through the Direct API, with facts, derived flags and the snapshot, is built
-too.
+too, and so is the advisory assessment: a recommendation from the snapshot (rules, or a model
+behind the worker's adapter layer when `LLM_PROVIDER` and a key are set) that an owner accepts
+or overrides.
 
-Still in progress: CSV import with the unmatched queue, the assessment and recommendation from the
-snapshot, policy drafts and publishing, and outbound case webhooks. Contract operations not yet
+Still in progress: CSV import with the unmatched queue, policy drafts and publishing, and
+outbound case webhooks. Contract operations not yet
 built return stubbed or `501` responses (see each operation's `x-status` in `openapi.yaml`).
 
 The full table is in

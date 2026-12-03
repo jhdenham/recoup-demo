@@ -4,7 +4,7 @@ import { ownerName } from "@/lib/owners";
 import { requestTime } from "@/lib/time";
 import { dateTime, humanize, money, relative } from "@/lib/format";
 import { AccessBadge, Flags, KindBadge, ModeBadge, SegmentLabel, StateBadge } from "@/components/case-badges";
-import { Badge, Card, Dl, Empty, ProblemCard, StatusTag } from "@/components/ui";
+import { Badge, Card, Dl, Empty, ProblemCard } from "@/components/ui";
 import { ActionPanel } from "./action-panel";
 import { RecommendationButtons } from "./recommendation-buttons";
 
@@ -140,39 +140,47 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
             <ActionPanel caseId={c.id} allowed={c.allowed_actions} />
           </Card>
 
-          <Card
-            title={
-              <span className="flex items-center gap-2">
-                AI suggestion <StatusTag status="stubbed" />
-              </span>
-            }
-          >
+          <Card title="AI suggestion">
             {recs.data?.data.length ? (
-              recs.data.data.map((r) => (
-                <div key={r.id} className="space-y-2 text-sm">
-                  <p className="font-medium">
-                    {r.suggestion.route_to === "account_owner"
-                      ? "Route to the account owner"
-                      : humanize(r.suggestion.route_to ?? "automation")}
-                    {r.suggestion.grace_days === 0 && ", no extra grace"}
-                    {r.suggestion.mode && `, keep ${r.suggestion.mode}`}
-                  </p>
-                  <ul className="list-disc space-y-1 pl-5 text-slate-700">
-                    {r.reasons.map((x) => (
-                      <li key={x}>{x}</li>
-                    ))}
-                  </ul>
-                  <p className="text-xs text-slate-500">
-                    Facts as of {dateTime(r.facts_as_of)} ·{" "}
-                    {r.within_policy_limits ? "within policy limits" : "outside policy limits"} · advisory only
-                  </p>
-                  {r.decision ? (
-                    <Badge tone={r.decision === "accepted" ? "green" : "gray"}>{humanize(r.decision)}</Badge>
-                  ) : c.allowed_actions.length > 0 ? (
-                    <RecommendationButtons caseId={c.id} recommendationId={r.id} />
-                  ) : null}
-                </div>
-              ))
+              <div className="space-y-4">
+                {recs.data.data.map((r, i) => {
+                  const latest = i === 0;
+                  return (
+                    <div
+                      key={r.id}
+                      className={latest ? "space-y-2 text-sm" : "space-y-1 border-t border-slate-100 pt-3 text-xs"}
+                    >
+                      <p className={latest ? "font-medium" : "font-medium text-slate-600"}>
+                        {r.suggestion.route_to === "account_owner"
+                          ? "Route to the account owner"
+                          : `Route to ${humanize(r.suggestion.route_to ?? "automation").toLowerCase()}`}
+                        {r.suggestion.grace_days === 0 && ", no extra grace"}
+                        {r.suggestion.offer_extension && ", offer more time"}
+                        {r.suggestion.mode && `, keep ${r.suggestion.mode}`}
+                      </p>
+                      {latest && (
+                        <ul className="list-disc space-y-1 pl-5 text-slate-700">
+                          {r.reasons.map((x) => (
+                            <li key={x}>{x}</li>
+                          ))}
+                        </ul>
+                      )}
+                      <p className="text-xs text-slate-500">
+                        {r.model === "rules" || !r.model ? "Rules" : r.model} · facts as of {dateTime(r.facts_as_of)} ·{" "}
+                        <span className="font-mono">{r.snapshot_hash.replace(/^sha256:/, "").slice(0, 8)}</span> ·{" "}
+                        {r.within_policy_limits ? "within policy limits" : "outside policy limits"} · advisory only
+                      </p>
+                      {r.decision ? (
+                        <Badge tone={r.decision === "accepted" ? "green" : "gray"}>{humanize(r.decision)}</Badge>
+                      ) : !latest ? (
+                        <Badge tone="gray">Superseded</Badge>
+                      ) : c.allowed_actions.length > 0 ? (
+                        <RecommendationButtons caseId={c.id} recommendationId={r.id} />
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
             ) : (
               <Empty>No suggestion for this case.</Empty>
             )}

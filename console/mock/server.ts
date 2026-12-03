@@ -752,7 +752,8 @@ route("GET", "/v1/actions/{action_id}", ({ me, params }) => {
 route("GET", "/v1/cases/{case_id}/recommendations", ({ me, params }) => {
   need(me, "cases:read");
   const c = findCase(me, params.case_id);
-  return json(200, { data: db.recommendations.filter((r) => r.case_id === c.id) }, { "x-stub": "true" });
+  const recs = db.recommendations.filter((r) => r.case_id === c.id);
+  return json(200, { data: recs.sort((a, b) => b.created_at.localeCompare(a.created_at)) });
 });
 route(
   "POST",
@@ -765,15 +766,22 @@ route(
     const b = await body();
     if (!["accepted", "overridden"].includes(b?.decision))
       throw invalid("decision", "enum", "decision must be accepted or overridden");
+    if (r.decision)
+      throw new HttpError(
+        409,
+        "already_decided",
+        "Recommendation already decided",
+        `Recommendation ${r.id} was already ${r.decision}.`,
+      );
     Object.assign(r, { decision: b.decision, decided_by: me.id, decided_at: iso(Date.now()) });
     addTimeline(
       c,
       "recommendation_added",
-      `${me.display_name} ${b.decision} the AI suggestion${b.reason ? `: ${b.reason}` : ""}`,
+      `${me.display_name} ${b.decision} the suggestion${b.reason ? `: ${b.reason}` : ""}`,
       userActor(me),
     );
     audit(me, `recommendation.${b.decision}`, { type: "recommendation", id: r.id }, requestId, b.reason ?? null);
-    return json(200, r, { "x-stub": "true" });
+    return json(200, r);
   },
 );
 route("POST", "/v1/cases/{case_id}/drafts", () => {

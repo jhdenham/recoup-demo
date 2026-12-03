@@ -157,7 +157,7 @@ stateDiagram-v2
 | Update | `apply_action` with a validator. Each `action_id` applies once; a duplicate gets the first result. |
 | Query | `get_status`: mode, access stage, next step and when, attempts, owner. The Case API adds it to the case read. |
 | Timers | Policy days after the failure. `DEMO_DAY_SECONDS` compresses a day (10 makes "7 days" 70 seconds). It's read by an activity, so replay never depends on the worker's environment. |
-| Activities | All I/O: `get_snapshot`, `evaluate_policy`, `get_segment_policy`, `write_state`, owner notifications, charge attempts. Each has timeouts and a retry policy. |
+| Activities | All I/O: `get_snapshot`, `evaluate_policy`, `get_segment_policy`, `write_state`, owner notifications, charge attempts, and the advisory `assess_case` and `store_recommendation` (run on open and when the snapshot hash changes; a failure is logged, never fatal). Each has timeouts and a retry policy. |
 | Determinism | The workflow never reads the clock, environment or database directly; the policy is evaluated in an activity and pinned per case. |
 | Testing | The time-skipping test environment runs multi-week cases in seconds. |
 

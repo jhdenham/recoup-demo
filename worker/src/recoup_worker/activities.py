@@ -12,10 +12,18 @@ from typing import Any
 import httpx
 from temporalio import activity
 
-from recoup_shared.api_models import CaseStateWrite
+from recoup_shared.api_models import (
+    CaseStateWrite,
+    CustomerSnapshot,
+    RecommendationInput,
+    SegmentPolicy,
+)
 from recoup_shared.settings import Settings
 
+from .assessment import Assessor, assessor_for
 from .case_api import CaseApi
+from .llm import MeteredAdapter, adapter_from_settings, prices_from_settings
+from .llm_recording import CaseApiLlmRecorder
 from .payments import PaymentProvider
 
 log = logging.getLogger(__name__)
@@ -28,11 +36,22 @@ class RecoveryActivities:
         payments: PaymentProvider,
         settings: Settings,
         slack: httpx.AsyncClient | None = None,
+        assessor: Assessor | None = None,
     ) -> None:
         self._api = api
         self._payments = payments
         self._settings = settings
         self._slack = slack or httpx.AsyncClient(timeout=httpx.Timeout(5.0))
+        # Rules only unless an LLM provider and key are configured (`recoup_worker.llm`).
+        # Every model call is metered into the Case API's `llm_calls`.
+        if assessor is None:
+            adapter = adapter_from_settings(settings)
+            if adapter is not None:
+                adapter = MeteredAdapter(
+                    adapter, CaseApiLlmRecorder(api), prices_from_settings(settings)
+                )
+            assessor = assessor_for(adapter)
+        self._assessor = assessor
 
     @activity.defn(name="get_snapshot")
     async def get_snapshot(self, customer_id: str, policy_version: str) -> dict[str, Any]:
@@ -119,6 +138,38 @@ class RecoveryActivities:
         """A managed-mode charge attempt through the payment provider."""
         return asdict(await self._payments.charge(invoice_id, amount, currency))
 
+    @activity.defn(name="assess_case")
+    async def assess_case(
+        self, case_id: str, snapshot: dict[str, Any], segment_policy: dict[str, Any]
+    ) -> dict[str, Any]:
+        """An advisory recommendation (`RecommendationInput`) from the snapshot the workflow
+        just read. Model problems fall back to rules here; this doesn't raise for them.
+
+        Storing is a separate activity, so a retried store sends this same answer instead
+        of asking the model again.
+        """
+        recommendation = await self._assessor.assess(
+            CustomerSnapshot.model_validate(snapshot),
+            SegmentPolicy.model_validate(segment_policy),
+            case_id,
+        )
+        log.info("Assessed case %s with %s", case_id, recommendation.model)
+        return recommendation.model_dump(mode="json", exclude_none=True)
+
+    @activity.defn(name="store_recommendation")
+    async def store_recommendation(
+        self, case_id: str, idempotency_key: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Store the recommendation on the case. The key is deterministic per workflow run
+        and snapshot hash, so a retry replays the first response."""
+        recommendation = RecommendationInput.model_validate(body)
+        return await self._api.request(
+            "POST",
+            f"/v1/internal/cases/{case_id}/recommendations",
+            json=recommendation.model_dump(mode="json", exclude_none=True),
+            headers={"Idempotency-Key": idempotency_key},
+        )
+
     def all(self) -> list[Any]:
         return [
             self.get_snapshot,
@@ -128,4 +179,6 @@ class RecoveryActivities:
             self.notify_owner,
             self.set_access,
             self.charge,
+            self.assess_case,
+            self.store_recommendation,
         ]

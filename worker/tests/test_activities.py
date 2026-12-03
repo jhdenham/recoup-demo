@@ -141,3 +141,85 @@ async def test_fake_payment_provider_declines() -> None:
     result = await _activities(Recorder()).charge("in_1", 1000, "usd")
     assert result == {"status": "declined", "decline_code": "requires_payment_method"}
     assert await FakePaymentProvider().get_invoice_status("in_1") == "open"
+
+
+def _recommendation() -> dict[str, Any]:
+    return {
+        "suggestion": {"grace_days": 0, "route_to": "account_owner"},
+        "reasons": ["No model is configured, so this uses rules only."],
+        "facts_as_of": "2026-12-02T23:00:00Z",
+        "snapshot_hash": "sha256:abc",
+        "policy_version": "2026-11-28.1",
+        "model": "rules",
+    }
+
+
+async def test_store_recommendation_posts_with_the_idempotency_key() -> None:
+    api = Recorder(lambda r: httpx.Response(201, json={"id": "rec_1"}))
+    out = await _activities(api).store_recommendation(
+        "cas_1", "run-1:rec:sha256:abc", _recommendation()
+    )
+    assert out == {"id": "rec_1"}
+    [request] = api.requests
+    assert (request.method, request.url.path) == (
+        "POST",
+        "/v1/internal/cases/cas_1/recommendations",
+    )
+    assert request.headers["Idempotency-Key"] == "run-1:rec:sha256:abc"
+    assert request.headers["Authorization"] == "Bearer dev-worker"
+    assert json.loads(request.content)["snapshot_hash"] == "sha256:abc"
+
+
+async def test_assess_case_uses_rules_without_a_configured_model() -> None:
+    now = "2026-12-03T12:00:00Z"
+    snapshot = {
+        "customer": {
+            "id": "cus_01JDEMO0000000000000000000",
+            "display_name": "Fernway Studio",
+            "segment": "self_serve",
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+        },
+        "as_of": now,
+        "snapshot_hash": "sha256:abc",
+        "policy_version": "2026-11-28.1",
+        "facts": [],
+        "flags": [],
+        "staleness": {},
+        "stale": False,
+    }
+    terms = {
+        "start_mode": "delegated",
+        "grace_days": 7,
+        "access_stages": [],
+        "owner_outreach": False,
+        "max_promise_days": 7,
+    }
+    out = await _activities(Recorder()).assess_case("cas_1", snapshot, terms)
+    assert out["model"] == "rules"
+    assert out["reasons"][0] == "No model is configured, so this uses rules only."
+    assert out["suggestion"]["grace_days"] == 7
+
+
+async def test_llm_call_records_post_to_the_case_api() -> None:
+    from recoup_shared.api_models import LlmCallInput
+    from recoup_worker.llm_recording import CaseApiLlmRecorder
+
+    api = Recorder(lambda r: httpx.Response(201, json={"id": "llm_1"}))
+    activities = _activities(api)
+    call = LlmCallInput.model_validate(
+        {
+            "purpose": "case_assessment",
+            "provider": "openai",
+            "model": "gpt-6-luna",
+            "outcome": "timeout",
+            "started_at": "2026-12-03T15:00:00Z",
+            "latency_ms": 20000,
+        }
+    )
+    await CaseApiLlmRecorder(activities._api).record(call)
+    [request] = api.requests
+    assert (request.method, request.url.path) == ("POST", "/v1/internal/llm-calls")
+    assert request.headers["Idempotency-Key"].startswith("llm-")
+    assert json.loads(request.content)["outcome"] == "timeout"

@@ -1,4 +1,12 @@
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ModelPrice(BaseModel):
+    """A model's prices per million tokens, in USD."""
+
+    input: float = Field(gt=0)
+    output: float = Field(gt=0)
 
 
 class Settings(BaseSettings):
@@ -30,6 +38,18 @@ class Settings(BaseSettings):
     demo_day_seconds: float = 86400.0
     # Slack incoming webhook for owner alerts; blank means timeline only.
     slack_webhook_url: str = ""
+    # The case assessment's LLM, behind the worker's adapter layer (`recoup_worker.llm`).
+    # Blank provider (or a blank key for it) means rules only: no model is called.
+    llm_provider: str = ""  # "openai"
+    llm_model: str = "gpt-6-luna"
+    # Seconds to wait for the model before falling back to rules.
+    llm_timeout_seconds: float = 20.0
+    # Prices per million tokens (USD) by `provider:model`, as JSON, e.g.
+    # {"openai:gpt-6-luna": {"input": 0.10, "output": 0.50}}. Each call's cost is stored with
+    # the prices used, so it stays right when prices change. A model with no entry gets no
+    # cost (tokens are still recorded); there is deliberately no default price.
+    llm_prices_per_mtok: dict[str, ModelPrice] = {}
+    openai_api_key: str = ""
     # The gateway's bearer token for the Case API (prototype auth: `dev-<persona>`).
     gateway_api_token: str = "dev-gateway"
     # Signing secret for Stripe webhooks; blank means the gateway rejects every Stripe event.

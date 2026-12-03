@@ -354,10 +354,89 @@ class Recommendation(BaseModel):
     facts_as_of: AwareDatetime
     snapshot_hash: str
     policy_version: str
-    within_policy_limits: bool
+    model: Annotated[
+        str | None,
+        Field(
+            description="What produced it, `rules` or a model ID. A rules recommendation says in its reasons why the model wasn't used.",
+            examples=["rules"],
+        ),
+    ] = None
+    within_policy_limits: Annotated[
+        bool,
+        Field(
+            description="Whether the suggestion stays within the pinned policy's terms (grace no longer than the segment's). Checked by the Case API."
+        ),
+    ]
     decision: RecommendationDecision | None = None
     decided_by: str | None = None
     decided_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+
+
+class LlmCallInputOutcome(StrEnum):
+    """
+    `rejected`: the model answered but the caller's checks refused the answer.
+    """
+
+    ok = "ok"
+    rejected = "rejected"
+    timeout = "timeout"
+    refusal = "refusal"
+    invalid_output = "invalid_output"
+    error = "error"
+
+
+class LlmCallInput(BaseModel):
+    """
+    One model call. Cost is captured at call time from the prices then in effect, so it stays right when prices change; tokens are kept so it can be recomputed.
+    """
+
+    purpose: Annotated[
+        str,
+        Field(
+            description="What the call was for, e.g. `case_assessment`.",
+            examples=["case_assessment"],
+            max_length=60,
+        ),
+    ]
+    provider: Annotated[str, Field(examples=["openai"], max_length=40)]
+    model: Annotated[str, Field(examples=["gpt-6-luna"], max_length=100)]
+    case_id: CaseId | None = None
+    subject_ref: Annotated[
+        str | None,
+        Field(
+            description="What the call was about, e.g. the snapshot hash an assessment read.",
+            max_length=200,
+        ),
+    ] = None
+    outcome: Annotated[
+        LlmCallInputOutcome,
+        Field(
+            description="`rejected`: the model answered but the caller's checks refused the answer."
+        ),
+    ]
+    error: Annotated[str | None, Field(max_length=500)] = None
+    started_at: AwareDatetime
+    latency_ms: Annotated[int, Field(ge=0)]
+    input_tokens: Annotated[int | None, Field(ge=0)] = None
+    output_tokens: Annotated[int | None, Field(ge=0)] = None
+    provider_request_id: Annotated[str | None, Field(max_length=200)] = None
+    input_price_micros_per_mtok: Annotated[
+        int | None, Field(description="Price per million input tokens at call time", ge=0)
+    ] = None
+    output_price_micros_per_mtok: Annotated[int | None, Field(ge=0)] = None
+    cost_micros: Annotated[
+        int | None,
+        Field(
+            description="Estimated cost in millionths of the currency unit; null if no price was configured. Ignores provider discounts such as cached input.",
+            ge=0,
+        ),
+    ] = None
+    currency: Annotated[str | None, Field(examples=["usd"])] = None
+
+
+class LlmCall(LlmCallInput):
+    id: Annotated[str, Field(pattern="^llm_[0-9A-Z]{26}$")]
     created_at: AwareDatetime
 
 

@@ -28,7 +28,8 @@ Three things to know when reading this:
 | Demo script with signed webhooks and ingest steps | Built |
 | Ops console against the real API | Built (also runs against a mock) |
 | CSV import with dry run, unmatched queue and linking | In progress |
-| Assessment and recommendation from the snapshot | In progress |
+| Assessment and recommendation from the snapshot: rules always, optional LLM behind an adapter layer, accept/override audited | Built (rules only unless `LLM_PROVIDER` and a key are set) |
+| LLM call metering: outcome, latency, tokens and cost per call in `llm_calls` | Built (reporting with SQL; no read API) |
 | Policy drafts and publishing | In progress |
 | Outbound case webhooks | In progress |
 

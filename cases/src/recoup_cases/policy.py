@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from recoup_shared import api_models
+from recoup_shared.money import format_money
 
 from .db import TENANT_ID
 from .facts import latest_fact
@@ -31,12 +32,6 @@ def get_policy(session: Session, version: str | None = None) -> PolicyVersion:
     if row is None:
         raise ProblemError(404, title="Policy version not found", detail=f"No version {version}.")
     return row
-
-
-def format_money(amount: int, currency: str) -> str:
-    """Minor units for a reason string: `$12,000.00` for USD, `1,234.50 EUR` otherwise."""
-    major = f"{amount / 100:,.2f}"
-    return f"${major}" if currency.lower() == "usd" else f"{major} {currency.upper()}"
 
 
 def _segment_label(segment: str) -> str:

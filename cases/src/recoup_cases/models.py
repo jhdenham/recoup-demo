@@ -273,6 +273,41 @@ class Recommendation(Base):
     created_at: Mapped[datetime] = _created()
 
 
+class LlmCall(Base):
+    """One model call (any purpose), failures included, for cost and latency reporting.
+
+    Written by the worker through `POST /v1/internal/llm-calls`. Holds no prompt or answer.
+    Cost is captured at call time (prices in millionths of the currency per million tokens),
+    and tokens are kept so it can be recomputed.
+    """
+
+    __tablename__ = "llm_calls"
+    __table_args__ = (
+        Index("ix_llm_calls_started", "tenant_id", "started_at"),
+        Index("ix_llm_calls_purpose_model", "tenant_id", "purpose", "model"),
+    )
+
+    id: Mapped[str] = mapped_column(ID, primary_key=True)  # llm_
+    tenant_id: Mapped[str] = _tenant()
+    purpose: Mapped[str] = mapped_column(String(60))
+    provider: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(100))
+    case_id: Mapped[str | None] = mapped_column(ForeignKey("cases.id"), index=True)
+    subject_ref: Mapped[str | None] = mapped_column(String(200))
+    outcome: Mapped[str] = mapped_column(String(20))
+    error: Mapped[str | None] = mapped_column(String(500))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    latency_ms: Mapped[int] = mapped_column(Integer)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    provider_request_id: Mapped[str | None] = mapped_column(String(200))
+    input_price_micros_per_mtok: Mapped[int | None] = mapped_column(BigInteger)
+    output_price_micros_per_mtok: Mapped[int | None] = mapped_column(BigInteger)
+    cost_micros: Mapped[int | None] = mapped_column(BigInteger)
+    currency: Mapped[str | None] = mapped_column(String(3))
+    created_at: Mapped[datetime] = _created()
+
+
 class PolicyVersion(Base):
     """A version of the recovery policy. Policies are rows, changed through the API."""
 

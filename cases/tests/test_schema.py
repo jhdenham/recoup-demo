@@ -18,6 +18,7 @@ EXPECTED_TABLES = {
     "unmatched_records",
     "mapping_rules",
     "recommendations",
+    "llm_calls",
     "policy_versions",
     "audit_events",
 }

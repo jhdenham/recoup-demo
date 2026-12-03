@@ -71,6 +71,8 @@ class FakeActivities:
         self.charge_status = "declined"
         self.snapshot_hash = "sha256:test"
         self.snapshot_flags: list[dict[str, Any]] = []
+        self.stored: list[tuple[str, dict[str, Any]]] = []  # (key, recommendation)
+        self.store_fails = False
 
     @activity.defn(name="get_snapshot")
     async def get_snapshot(self, customer_id: str, policy_version: str) -> dict[str, Any]:
@@ -140,8 +142,33 @@ class FakeActivities:
             return {"status": "succeeded", "decline_code": None}
         return {"status": "declined", "decline_code": "requires_payment_method"}
 
+    @activity.defn(name="assess_case")
+    async def assess_case(
+        self, case_id: str, snapshot: dict[str, Any], segment_policy: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.calls.append(("assess_case", (case_id, snapshot["snapshot_hash"], segment_policy)))
+        return {
+            "suggestion": {"grace_days": 0, "route_to": "account_owner"},
+            "reasons": ["No model is configured, so this uses rules only."],
+            "facts_as_of": snapshot["as_of"],
+            "snapshot_hash": snapshot["snapshot_hash"],
+            "policy_version": snapshot["policy_version"],
+            "model": "rules",
+        }
+
+    @activity.defn(name="store_recommendation")
+    async def store_recommendation(
+        self, case_id: str, idempotency_key: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self.store_fails:
+            raise ApplicationError("Case not found", type="http_404", non_retryable=True)
+        self.stored.append((idempotency_key, body))
+        return {"id": "rec_01JDEMO0000000000000000000", **body}
+
     def all(self) -> list[Any]:
         return [
+            self.assess_case,
+            self.store_recommendation,
             self.get_snapshot,
             self.evaluate_policy,
             self.get_segment_policy,
@@ -1081,5 +1108,59 @@ async def test_facts_changed_rereads_the_snapshot(env: WorkflowEnvironment) -> N
         assert fakes.called("get_snapshot")[-1] == (CUSTOMER_ID, "2026-11-28.1")
         assert run.last["mode"] == before["mode"]
         assert run.last["next_step"] == before["next_step"]
+
+    await _run(env, fakes, test)
+
+
+async def test_assesses_on_open_and_when_the_snapshot_changes(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await _until(lambda: len(fakes.stored) == 1, "a recommendation on open")
+        key, body = fakes.stored[0]
+        assert body["snapshot_hash"] == "sha256:test"
+        assert key.endswith(":rec:sha256:test")
+        # The assessment sees the pinned segment terms.
+        [(case_id, _, terms)] = fakes.called("assess_case")
+        assert (case_id, terms["grace_days"]) == (CASE_ID, 30)
+
+        # Same snapshot: no new assessment.
+        await run.handle.signal(
+            FACTS_CHANGED_SIGNAL,
+            {"customer_id": CUSTOMER_ID, "batch_id": "bat_1", "fact_ids": []},
+        )
+        await _until(lambda: len(fakes.called("get_snapshot")) == 2, "a second snapshot read")
+        await _settle()
+        assert len(fakes.stored) == 1
+
+        # A new snapshot hash: a new recommendation, under a new key.
+        fakes.snapshot_hash = "sha256:after"
+        await run.handle.signal(
+            FACTS_CHANGED_SIGNAL,
+            {"customer_id": CUSTOMER_ID, "batch_id": "bat_2", "fact_ids": ["fct_1"]},
+        )
+        await _until(lambda: len(fakes.stored) == 2, "a second recommendation")
+        key, body = fakes.stored[1]
+        assert body["snapshot_hash"] == "sha256:after"
+        assert key.endswith(":rec:sha256:after")
+        # Advice only: the recovery itself is unchanged.
+        assert run.last["mode"] == "suspended"
+
+    await _run(env, fakes, test)
+
+
+async def test_a_failed_assessment_does_not_stop_recovery(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE)
+    fakes.store_fails = True
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await _until(lambda: bool(fakes.called("assess_case")), "an assessment")
+        await _settle()
+        await run.signal(_event("payment_succeeded"))
+        result = await run.handle.result()
+        assert result["resolution"] == "recovered"
+        assert fakes.stored == []
 
     await _run(env, fakes, test)
