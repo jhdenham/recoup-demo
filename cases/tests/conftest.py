@@ -2,7 +2,8 @@
 throwaway schema, and skip if none is reachable."""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, event, select, text
 from sqlalchemy.orm import Session
+from temporalio.client import Client
 
 from recoup_cases import seed_data as data
 from recoup_cases.db import get_session, session_factory
@@ -17,6 +19,8 @@ from recoup_cases.main import app
 from recoup_cases.models import Case, Customer, CustomerIdentity
 from recoup_cases.seed import seed
 from recoup_shared.settings import Settings
+
+from .temporal_support import TemporalHarness, temporal_dev_server
 
 
 @pytest.fixture
@@ -92,13 +96,66 @@ def api(engine: Engine) -> Iterator[Api]:
     seed(engine)
 
     def _session() -> Iterator[Session]:
-        with session_factory(engine).begin() as session:
-            yield session
+        with session_factory(engine)() as session:
+            try:
+                yield session
+                session.commit()
+            except BaseException:
+                session.rollback()
+                raise
 
     app.dependency_overrides[get_session] = _session
     app.state.temporal = None
     try:
         yield Api(TestClient(app, raise_server_exceptions=False), engine)
     finally:
+        app.dependency_overrides.pop(get_session, None)
+        app.state.temporal = None
+
+
+# ───────────────────────── Temporal ─────────────────────────
+
+
+@pytest.fixture(scope="session")
+def temporal() -> Iterator[TemporalHarness]:
+    """A Temporal dev server with the stand-in workflow. Skips without the `temporal` CLI."""
+    with temporal_dev_server() as address:
+        if address is None:
+            pytest.skip("The temporal CLI isn't installed (brew install temporal)")
+        harness = TemporalHarness(address)
+        try:
+            yield harness
+        finally:
+            harness.close()
+
+
+@pytest.fixture
+def live_api(engine: Engine, temporal: TemporalHarness) -> Iterator[Api]:
+    """Like `api`, but the app has a real Temporal client, created in a test lifespan on
+    the test client's own event loop (as the real lifespan does)."""
+    seed(engine)
+
+    def _session() -> Iterator[Session]:
+        with session_factory(engine)() as session:
+            try:
+                yield session
+                session.commit()
+            except BaseException:
+                session.rollback()
+                raise
+
+    @asynccontextmanager
+    async def _lifespan(app_: Any) -> AsyncIterator[None]:
+        app_.state.temporal = await Client.connect(temporal.address)
+        yield
+
+    original = app.router.lifespan_context
+    app.router.lifespan_context = _lifespan
+    app.dependency_overrides[get_session] = _session
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            yield Api(client, engine)
+    finally:
+        app.router.lifespan_context = original
         app.dependency_overrides.pop(get_session, None)
         app.state.temporal = None

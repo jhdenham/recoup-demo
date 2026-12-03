@@ -81,16 +81,18 @@ export interface paths {
         put?: never;
         /**
          * Take an action on a case
-         * @description A person asks the system to do something on one case. The action is stored, audited,
-         *     then passed to the case's workflow:
+         * @description A person asks the system to do something on one case. Every action goes to the case's
+         *     workflow as the Temporal Update `apply_action`, whose validator has the last word:
          *
-         *     | `type` | Temporal call | Response | Status |
-         *     | --- | --- | --- | --- |
-         *     | `start_outreach` | Signal `outreach_started` | `202` | built |
-         *     | `log_outcome` | Update `log_owner_outcome` | `200`, or `422` if the validator rejects it | built |
-         *     | `pause`, `resume`, `extend_grace`, `waive` | Update `support_action` | `200`, or `422` | built |
-         *     | `assign_owner` | Signal `owner_assigned` | `202` | stubbed |
-         *     | `write_off` | Update `support_action` (scope `cases:write_off`) | `200` | planned |
+         *     | `type` | Response | Status |
+         *     | --- | --- | --- |
+         *     | `start_outreach`, `log_outcome`, `pause`, `resume`, `extend_grace`, `waive`, `assign_owner` | `200` with the workflow's result, or `422` if the validator rejects it | built |
+         *     | `write_off` (also needs scope `cases:write_off`) | `501` | planned |
+         *
+         *     Before asking the workflow, the API answers `409 action_not_allowed` for a resolved case
+         *     or an action not offered in the case's current state (see `CaseDetail.allowed_actions`),
+         *     and `409 workflow_not_running` if the case has no running workflow. Applied and rejected
+         *     actions are both stored and audited; only applied ones appear on the timeline.
          *
          *     The Temporal Update ID is derived from the `Idempotency-Key`, so a retried request
          *     never applies an action twice.
@@ -776,6 +778,10 @@ export interface paths {
          *     signal-with-start on workflow ID `recovery-{provider}-{invoice_id}`. A new case starts
          *     as `pending_start`. The `Idempotency-Key` is the provider's event ID. If the start fails
          *     the API returns `503` so the provider retries delivery.
+         *
+         *     Only `payment_failed`, `invoice_overdue` and `dispute_opened` can open a case; any other
+         *     event for an unknown invoice is a `409 no_case`. An event for a resolved case is recorded
+         *     on its timeline but not delivered: a finished workflow is never restarted.
          */
         post: operations["ingestProviderEvent"];
         delete?: never;
@@ -796,7 +802,11 @@ export interface paths {
         get?: never;
         /**
          * Workflow writes a state change
-         * @description Called from a workflow activity. `expected_version` must match the stored version, or the write is rejected with `409`. Also appends the timeline entry and emits webhook events.
+         * @description Called from a workflow activity. `expected_version` must match the stored version, or
+         *     the write is rejected with `409 version_conflict`. Only the fields present in the body
+         *     change (an explicit `null` clears one). Also appends the timeline entries and emits
+         *     webhook events. An activity retry reuses its `Idempotency-Key`, so a write that succeeded
+         *     but whose response was lost is replayed rather than rejected as stale.
          */
         put: operations["writeCaseState"];
         post?: never;
@@ -2109,16 +2119,6 @@ export interface operations {
                     "application/json": components["schemas"]["Action"];
                 };
             };
-            /** @description The signal was sent. The outcome appears on the timeline. */
-            202: {
-                headers: {
-                    "Idempotent-Replayed": components["headers"]["IdempotentReplayed"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Action"];
-                };
-            };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
@@ -3291,6 +3291,18 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            /**
+             * @description No case exists for this invoice and the event can't open one (`code: no_case`), or
+             *     the event ID was already used for a different event (`code: idempotency_key_reused`).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             422: components["responses"]["Unprocessable"];
             503: components["responses"]["Unavailable"];
         };

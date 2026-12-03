@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from recoup_shared import api_models
 
 from .db import TENANT_ID
-from .models import Case, CaseTimelineEntry, Customer, CustomerFact, PolicyVersion
+from .models import Action, Case, CaseTimelineEntry, Customer, CustomerFact, PolicyVersion
 
 
 def customer_ref(c: Customer) -> api_models.CustomerRef:
@@ -130,5 +130,22 @@ def policy_model(row: PolicyVersion) -> api_models.Policy:
             **_policy_summary_dict(row),
             "default_segment": row.default_segment,
             "segments": row.segments,
+        }
+    )
+
+
+def action_model(row: Action) -> api_models.Action:
+    return api_models.Action.model_validate(
+        {
+            "id": row.id,
+            "case_id": row.case_id,
+            "type": row.type,
+            "params": row.params or {},
+            "reason": row.reason,
+            "status": row.status,
+            "result": row.result,
+            "actor": row.actor,
+            "temporal_ref": row.temporal_ref,
+            "created_at": row.created_at,
         }
     )

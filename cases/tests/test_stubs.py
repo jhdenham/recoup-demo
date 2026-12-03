@@ -148,7 +148,18 @@ def test_planned_operations_check_scopes_first() -> None:
 
 
 def test_real_handlers_replace_built_stubs() -> None:
-    for operation_id in ("getMe", "listCases", "getCase", "evaluatePolicy", "listAuditEvents"):
+    for operation_id in (
+        "getMe",
+        "listCases",
+        "getCase",
+        "evaluatePolicy",
+        "listAuditEvents",
+        "ingestProviderEvent",
+        "writeCaseState",
+        "createCaseAction",
+        "listCaseActions",
+        "getAction",
+    ):
         assert operation_id not in STUBBED
 
 
@@ -199,7 +210,6 @@ def test_validation_error_is_a_problem() -> None:
 @pytest.mark.parametrize(
     ("url", "model"),
     [
-        ("/v1/actions/act_01JF3QD4E6G8J0K2M4N6P8R0S2", api_models.Action),
         ("/v1/ingest/batches/bat_01JF3Q5V7X9Z1B3D5F7H9K1M3P", api_models.Batch),
         ("/v1/customers/cus_01JF2A7M3N5P7Q9R1S3T5V7W9X", api_models.CustomerDetail),
     ],

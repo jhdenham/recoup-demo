@@ -45,9 +45,18 @@ def _sessions() -> sessionmaker[Session]:
 
 
 def get_session() -> Iterator[Session]:
-    """FastAPI dependency: one session per request, committed if the handler succeeds."""
-    with _sessions().begin() as session:
-        yield session
+    """FastAPI dependency: one session per request.
+
+    Committed if the handler returns, rolled back if it raises. Write handlers also commit
+    explicitly before they respond, so a client never sees success for an uncommitted change.
+    """
+    with _sessions()() as session:
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
 
 
 SessionDep = Annotated[Session, Depends(get_session)]
