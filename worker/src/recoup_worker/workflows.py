@@ -13,17 +13,32 @@ seconds (read once, by an activity, so replay never depends on the worker's sett
 
 Actions: the `apply_action` Update. Its validator refuses what the workflow can't do in
 its current state (any action on a resolved case, a promise date in the past or beyond the
-policy's `max_promise_days`, and action types not built yet). The handler changes the
-workflow's state and returns its status; the main loop writes the change to the case, so
-the Update never calls back into the Case API while the API is still waiting for it.
+policy's `max_promise_days`, a pause while suspended, a resume while not suspended or
+suspended for a dispute, a grace extension once access is locked or with no access change
+pending, and action types not built yet). It repeats the Case API's checks because the case
+row can lag behind the workflow. The handler changes the workflow's state and returns its
+status; the main loop writes the change to the case, so the Update never calls back into
+the Case API while the API is still waiting for it. Each `action_id` is applied once: a
+duplicate gets the result the first one returned.
 
 Promise to pay: the case is suspended until 15:00 UTC on the promise date (compressed like
 every other wait), then collection resumes in managed mode with a charge attempt. A
 payment in the meantime resolves the case as usual.
 
-Not here yet: the other actions, and the `facts_changed` signal and assessment.
+Support actions:
+- `pause`: suspended (`support_pause`) for `pause_days`, on a durable timer; when it fires,
+  collection resumes as for `resume`. Access changes and charges are held meanwhile.
+- `resume`: cancels any pause or promise timer and switches to managed (until assumption
+  A1 is verified) with a charge attempt an hour out.
+- `extend_grace`: moves every pending access stage back by `extra_days`, keeping their order.
+- `waive`: `access_downgrade` restores full access (`set_access`, called from the handler:
+  it's entitlements, not the Case API) and cancels the next pending access stage;
+  `late_fee` is recorded by the Case API only (no fee model yet).
+
+Not here yet: the remaining actions, and the `facts_changed` signal and assessment.
 """
 
+import asyncio
 import contextlib
 import math
 from dataclasses import dataclass
@@ -39,10 +54,15 @@ with workflow.unsafe.imports_passed_through():
         CustomerSnapshot,
         DomainEvent,
         DomainEventType,
+        ExtendGraceAction,
         LogOutcomeAction,
         LogOutcomeActionOutcome,
+        PauseAction,
         PolicyDecision,
+        ResumeAction,
         SegmentPolicy,
+        WaiveAction,
+        WaiveActionWaive,
     )
     from recoup_shared.workflow_contract import (
         APPLY_ACTION_UPDATE,
@@ -72,7 +92,11 @@ _NEXT_STEP_TYPES = {
     "access": "access_downgrade",
     "charge": "charge_attempt",
     "promise": "resume_collection",
+    "pause": "resume_collection",
 }
+
+# How soon a resume charges (as in the mock: an hour, compressed like a policy day).
+RESUME_CHARGE_DAYS = 1 / 24
 
 # When on the promise date a promise to pay falls due (as in the mock: 15:00 UTC).
 PROMISE_TIME = time(15, 0, tzinfo=UTC)
@@ -86,16 +110,21 @@ Entry = tuple[str, str, dict[str, Any] | None]  # (timeline type, summary, data)
 class Step:
     """A timer: something the workflow does `day` policy days after the failure."""
 
-    kind: str  # owner_reminder | owner_escalation | access | charge | promise
+    kind: str  # owner_reminder | owner_escalation | access | charge | promise | pause
     day: int
     at: datetime
     description: str
     stage: str | None = None
+    cancelled: bool = False  # an access stage waived while it was about to run
 
 
 def _money(amount: int | None, currency: str) -> str:
     major = f"{(amount or 0) / 100:,.2f}"
     return f"${major}" if currency.lower() == "usd" else f"{major} {currency.upper()}"
+
+
+def _days(n: int) -> str:
+    return f"{n} day" if n == 1 else f"{n} days"
 
 
 def _join(channels: list[str]) -> str:
@@ -144,6 +173,12 @@ class RecoveryWorkflow:
         self._max_promise_days = 0
         self._promise_date: date | None = None
         self._unwritten: list[Entry] = []  # changes made by an Update, for the main loop to write
+        self._applied: dict[str, dict[str, Any]] = {}  # action_id -> the result it returned
+        self._applying: set[str] = set()  # action_ids whose handler is still running
+        # Access changes (a stage timer, a waive) run one at a time. `_access_due` is the
+        # stage the main loop has taken off the timers but not applied yet.
+        self._access_lock = asyncio.Lock()
+        self._access_due: Step | None = None
 
     # ── Contract: signal and query ──
 
@@ -159,12 +194,31 @@ class RecoveryWorkflow:
     async def apply_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         # An Update can arrive before the policy is loaded; check again once it is.
         await workflow.wait_condition(lambda: self._state != "pending_start")
-        self._check_action(payload)
         request = ApplyActionInput.model_validate(payload)
+        action_id = request.action_id
+        if action_id in self._applying:  # the same action, still being applied
+            await workflow.wait_condition(lambda: action_id in self._applied)
+        if action_id in self._applied:
+            return self._applied[action_id]
+        self._check_action(payload)
+        self._applying.add(action_id)
         action = request.action.root
-        assert isinstance(action, LogOutcomeAction) and action.promise_date is not None
-        self._promise(action.promise_date, request.actor.display_name or request.actor.id)
-        return self.get_status()
+        who = request.actor.display_name or request.actor.id
+        if isinstance(action, PauseAction):
+            self._pause(action.pause_days, who)
+        elif isinstance(action, ResumeAction):
+            self._resume(f"{who} resumed collection")
+        elif isinstance(action, ExtendGraceAction):
+            self._extend_grace(action.extra_days, who)
+        elif isinstance(action, WaiveAction):
+            await self._waive(action.waive, who)
+        else:
+            assert isinstance(action, LogOutcomeAction) and action.promise_date is not None
+            self._promise(action.promise_date, who)
+        result = self.get_status()
+        self._applied[action_id] = result
+        self._applying.discard(action_id)
+        return result
 
     @apply_action.validator
     def validate_action(self, payload: dict[str, Any]) -> None:
@@ -173,12 +227,18 @@ class RecoveryWorkflow:
     def _check_action(self, payload: dict[str, Any]) -> None:
         request = ApplyActionInput.model_validate(payload)
         action = request.action.root
+        if request.action_id in self._applied or request.action_id in self._applying:
+            return  # a duplicate: the handler answers with the first result
         if self._state == "resolved":
             _reject(
                 "action_not_allowed",
                 f"Case {self._start.case_id} is resolved ({self._resolution}); "
                 "no further actions are accepted.",
             )
+        if isinstance(action, PauseAction | ResumeAction | ExtendGraceAction | WaiveAction):
+            if self._state != "pending_start":  # else the handler checks once it's known
+                self._check_support_action(action)
+            return
         if not (
             isinstance(action, LogOutcomeAction)
             and action.outcome == LogOutcomeActionOutcome.promise_to_pay
@@ -214,6 +274,41 @@ class RecoveryWorkflow:
                     f"{self._segment.replace('_', '-')} segment (this is {days}).",
                 ),
             )
+
+    def _check_support_action(
+        self, action: PauseAction | ResumeAction | ExtendGraceAction | WaiveAction
+    ) -> None:
+        """The Case API's `allowed_actions` rules, against the workflow's own state, plus
+        the ones only the workflow can check (is there an access change to move?)."""
+        reason = f" ({self._suspension_reason})" if self._suspension_reason else ""
+        if isinstance(action, PauseAction) and self._mode == "suspended":
+            _reject(
+                "action_not_allowed",
+                f"pause is not available while the case is suspended{reason}.",
+            )
+        if isinstance(action, ResumeAction) and (
+            self._mode != "suspended" or self._suspension_reason == "dispute"
+        ):
+            _reject(
+                "action_not_allowed",
+                f"resume is not available while the case is {self._mode}{reason}.",
+            )
+        if isinstance(action, ExtendGraceAction):
+            if self._access == "locked":
+                _reject(
+                    "action_not_allowed", "extend_grace is not available once access is locked."
+                )
+            if self._next_access() is None:
+                message = "There's no pending access change to extend."
+                _reject("nothing_to_extend", message, ("extra_days", "nothing_pending", message))
+        if (
+            isinstance(action, WaiveAction)
+            and action.waive == WaiveActionWaive.access_downgrade
+            and self._access == "full"
+            and self._next_access() is None
+        ):
+            message = "Access is full and no downgrade is pending, so there's nothing to waive."
+            _reject("nothing_to_waive", message, ("waive", "nothing_pending", message))
 
     @workflow.query(name=STATUS_QUERY)
     def get_status(self) -> dict[str, Any]:
@@ -385,22 +480,21 @@ class RecoveryWorkflow:
 
     def _promise(self, promise_date: date, who: str) -> None:
         """Suspend collection until the promise date. Writes happen in the main loop."""
-        assert self._started_at is not None
         now = workflow.now()
         due = datetime.combine(promise_date, PROMISE_TIME)
         wait = max((due - now).total_seconds(), 0.0) * self._day_seconds / 86400
         at = now + timedelta(seconds=wait)
-        # The owner has acted, so no reminders; charges wait for the promise.
+        # The owner has acted, so no reminders; charges wait for the promise, which also
+        # replaces a support pause.
         self._steps = [
             s
             for s in self._steps
-            if s.kind not in ("owner_reminder", "owner_escalation", "charge", "promise")
+            if s.kind not in ("owner_reminder", "owner_escalation", "charge", "promise", "pause")
         ]
-        day = math.ceil((at - self._started_at).total_seconds() / self._day_seconds)
         self._steps.append(
             Step(
                 "promise",
-                day,
+                self._day_of(at),
                 at,
                 f"Resume collection in managed mode if {promise_date.isoformat()} passes unpaid",
             )
@@ -442,6 +536,119 @@ class RecoveryWorkflow:
         )
         await self._charge(step)
 
+    def _pause(self, days: int, who: str) -> None:
+        """Support pause: suspended for `days`, then collection resumes as for `resume`."""
+        at = self._at(days)
+        # Nothing may end the pause early: no owner escalation, no charges. Access stages
+        # stay scheduled but are held while suspended.
+        self._steps = [
+            s
+            for s in self._steps
+            if s.kind not in ("owner_reminder", "owner_escalation", "charge", "pause")
+        ]
+        self._steps.append(
+            Step("pause", self._day_of(at), at, "Pause ends; resume collection in managed mode")
+        )
+        previous = (self._mode, self._suspension_reason)
+        self._mode, self._suspension_reason = "suspended", "support_pause"
+        self._unwritten.append(
+            (
+                "mode_changed",
+                f"Collection paused by {who} for {_days(days)}. Durable timer set.",
+                {
+                    "from": previous[0],
+                    "to": "suspended",
+                    "previous_suspension_reason": previous[1],
+                    "suspension_reason": "support_pause",
+                    "pause_days": days,
+                    "resume_at": at.isoformat(),
+                },
+            )
+        )
+
+    def _resume(self, cause: str) -> None:
+        """Back to managed (until assumption A1 is verified) with a charge attempt an hour
+        out, then the rest of the retry schedule. Cancels any pause or promise timer."""
+        self._steps = [
+            s
+            for s in self._steps
+            if s.kind not in ("pause", "promise", "owner_reminder", "owner_escalation", "charge")
+        ]
+        previous = (self._mode, self._suspension_reason)
+        self._mode, self._suspension_reason = "managed", None
+        self._paused = False
+        self._promise_date = None
+        at = self._at(RESUME_CHARGE_DAYS)
+        today = self._day_of(at)
+        self._steps.append(
+            Step("charge", today, at, "Charge by API (managed mode until A1 is verified)")
+        )
+        self._schedule_charges(after_day=today)
+        self._unwritten.append(
+            (
+                "mode_changed",
+                f"{cause}: switched from {previous[0]} to managed; charge attempt in an hour",
+                {
+                    "from": previous[0],
+                    "to": "managed",
+                    "previous_suspension_reason": previous[1],
+                    "charge_at": at.isoformat(),
+                },
+            )
+        )
+
+    def _extend_grace(self, days: int, who: str) -> None:
+        """Move every pending access stage back by `days`, so they keep their order."""
+        shift = timedelta(seconds=days * self._day_seconds)
+        moved = []
+        for step in self._access_steps():
+            moved.append({"stage": step.stage, "from_day": step.day, "to_day": step.day + days})
+            step.day += days
+            step.at += shift
+            step.description = f"{step.description} (grace +{days}d)"
+        first = moved[0]  # the validator made sure there is one
+        self._unwritten.append(
+            (
+                "access_changed",
+                f"Grace extended by {_days(days)} by {who}: "
+                f"{_STAGE_LABELS[first['stage']]} access now on day {first['to_day']}",
+                {"from": self._access, "to": self._access, "extra_days": days, "moved": moved},
+            )
+        )
+
+    async def _waive(self, waive: WaiveActionWaive, who: str) -> None:
+        """`access_downgrade`: restore full access and cancel the next pending stage.
+        `late_fee`: nothing to change (no fee model yet); the Case API records it."""
+        if waive != WaiveActionWaive.access_downgrade:
+            return
+        async with self._access_lock:
+            cancelled = self._next_access()
+            if cancelled is not None:
+                cancelled.cancelled = True
+                if cancelled in self._steps:
+                    self._steps.remove(cancelled)
+            data = {"cancelled_stage": cancelled.stage if cancelled else None, "waived": True}
+            if self._access == "full":
+                # The validator made sure a downgrade was pending.
+                assert cancelled is not None and cancelled.stage is not None
+                summary = (
+                    f"{who} waived the {_STAGE_LABELS[cancelled.stage]} downgrade due on "
+                    f"day {cancelled.day}; access stays full"
+                )
+                self._unwritten.append(
+                    ("access_changed", summary, {"from": "full", "to": "full", **data})
+                )
+                return
+            await self._act(RecoveryActivities.set_access, self._start.case_id, "full")
+            previous, self._access = self._access, "full"
+        self._unwritten.append(
+            (
+                "access_changed",
+                f"Access restored to full: {who} waived the {_STAGE_LABELS[previous]} downgrade",
+                {"from": previous, "to": "full", **data},
+            )
+        )
+
     # ── Timers ──
 
     async def _run_step(self, step: Step) -> None:
@@ -464,8 +671,16 @@ class RecoveryWorkflow:
             await self._escalate(step)
         elif step.kind == "access":
             assert step.stage is not None
-            await self._act(RecoveryActivities.set_access, self._start.case_id, step.stage)
-            previous, self._access = self._access, step.stage
+            self._access_due = step
+            async with self._access_lock:
+                self._access_due = None
+                if step.cancelled:  # waived while this waited for the lock
+                    return
+                if step.at > workflow.now():  # grace extended meanwhile
+                    self._steps.append(step)
+                    return
+                await self._act(RecoveryActivities.set_access, self._start.case_id, step.stage)
+                previous, self._access = self._access, step.stage
             await self._write(
                 [
                     (
@@ -479,6 +694,8 @@ class RecoveryWorkflow:
             await self._charge(step)
         elif step.kind == "promise":
             await self._promise_due(step)
+        elif step.kind == "pause":
+            self._resume("Support pause ended")  # written by the main loop
 
     async def _escalate(self, step: Step) -> None:
         channels = await self._notify(
@@ -541,6 +758,27 @@ class RecoveryWorkflow:
         for day in self._retry_days:
             if day > after_day:
                 self._schedule("charge", day, "Charge the saved payment method")
+
+    def _day_of(self, at: datetime) -> int:
+        """The policy day (counted from the start) that `at` falls on."""
+        assert self._started_at is not None
+        return math.ceil((at - self._started_at).total_seconds() / self._day_seconds)
+
+    def _at(self, days: float) -> datetime:
+        """`days` policy days from now."""
+        return workflow.now() + timedelta(seconds=days * self._day_seconds)
+
+    def _access_steps(self) -> list[Step]:
+        """Access stages not applied yet, earliest first, including one the main loop has
+        taken off the timers but is still waiting to apply."""
+        steps = [s for s in self._steps if s.kind == "access"]
+        if self._access_due is not None and not self._access_due.cancelled:
+            steps.append(self._access_due)
+        return sorted(steps, key=lambda s: (s.at, s.day))
+
+    def _next_access(self) -> Step | None:
+        steps = self._access_steps()
+        return steps[0] if steps else None
 
     def _next_due(self) -> Step | None:
         """The earliest timer that can run now. Access changes and charges wait while suspended."""

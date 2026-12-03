@@ -216,10 +216,10 @@ class Run:
     async def signal(self, event: dict[str, Any]) -> None:
         await self.handle.signal(EVENT_SIGNAL, event)
 
-    async def act(self, action: dict[str, Any]) -> dict[str, Any]:
-        """Send `apply_action` the way the Case API does."""
+    async def act(self, action: dict[str, Any], action_id: str | None = None) -> dict[str, Any]:
+        """Send `apply_action` the way the Case API does (a new Update ID every time)."""
         payload = {
-            "action_id": f"act_{uuid.uuid4().hex[:16]}",
+            "action_id": action_id or f"act_{uuid.uuid4().hex[:16]}",
             "action": {"reason": "Logged from the test", **action},
             "actor": {"type": "user", "id": "usr_owner_dana", "display_name": "Dana Ortiz"},
         }
@@ -481,8 +481,8 @@ async def test_validator_rejects_bad_promises_and_unbuilt_actions(env: WorkflowE
         past = await run.rejection(_promise(today - timedelta(days=1)))
         assert past.type == "promise_date_in_past"
 
-        pause = await run.rejection({"type": "pause", "pause_days": 3})
-        assert pause.type == "action_not_supported"
+        outreach = await run.rejection({"type": "start_outreach"})
+        assert outreach.type == "action_not_supported"
         card = await run.rejection({"type": "log_outcome", "outcome": "card_updated"})
         assert card.type == "action_not_supported"
 
@@ -490,5 +490,294 @@ async def test_validator_rejects_bad_promises_and_unbuilt_actions(env: WorkflowE
         assert len(fakes.writes) == 1
         await run.act(_promise(today + timedelta(days=14)))
         await run.writes(2)
+
+    await _run(env, fakes, test)
+
+
+# ── Support actions ──
+
+NO_STAGES = {**SELF_SERVE, "access_stages": []}
+
+
+def _at(step: dict[str, Any]) -> datetime:
+    return datetime.fromisoformat(step["at"])
+
+
+def _close(a: datetime, b: datetime) -> bool:
+    """Equal but for the real seconds that pass between the test's reads and the workflow's."""
+    return abs(a - b) < timedelta(minutes=1)
+
+
+def _mode_changes(fakes: FakeActivities) -> list[str]:
+    return [s for t, s in fakes.entries() if t == "mode_changed"]
+
+
+async def test_pause_suspends_then_resumes_on_its_own(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        now = await run.env.get_current_time()
+
+        result = await run.act({"type": "pause", "pause_days": 3})
+        assert result["mode"] == "suspended"
+        assert result["next_step"]["type"] == "resume_collection"
+        assert _close(_at(result["next_step"]), now + 3 * DAY)
+
+        await run.writes(2)
+        assert run.last["mode"] == "suspended"
+        assert run.last["suspension_reason"] == "support_pause"
+        assert run.last["next_step"] == result["next_step"]
+        assert run.last["timeline"][0]["type"] == "mode_changed"
+        assert run.last["timeline"][0]["summary"] == (
+            "Collection paused by Dana Ortiz for 3 days. Durable timer set."
+        )
+
+        await run.env.sleep(3 * DAY + timedelta(minutes=5))
+        await run.writes(3)
+        assert run.last["mode"] == "managed"
+        assert run.last["suspension_reason"] is None
+        assert run.last["next_step"]["type"] == "charge_attempt"
+        assert run.last["timeline"][0]["summary"].startswith("Support pause ended: switched")
+
+        await run.env.sleep(timedelta(hours=1))
+        await run.writes(4)
+        assert fakes.called("charge") == [("in_hero", 1_200_000, "usd")]
+        assert fakes.called("set_access") == []  # read-only isn't due until day 7
+
+    await _run(env, fakes, test)
+
+
+async def test_resume_switches_to_managed_and_cancels_the_pause(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await run.act({"type": "pause", "pause_days": 10})
+        await run.writes(2)
+
+        # Read-only is due on day 7, but access is never reduced while paused.
+        await run.env.sleep(8 * DAY)
+        await _settle()
+        assert fakes.called("set_access") == []
+        assert fakes.called("charge") == []
+        assert len(fakes.writes) == 2
+
+        now = await run.env.get_current_time()
+        result = await run.act({"type": "resume"})
+        assert result["mode"] == "managed"
+        # The overdue read-only stage runs first; then the charge an hour out.
+        await run.writes(4)
+        resumed = next(w for w in fakes.writes if w["mode"] == "managed")
+        assert resumed["suspension_reason"] is None
+        assert resumed["timeline"][0]["summary"].startswith("Dana Ortiz resumed collection")
+        assert resumed["next_step"]["type"] in ("access_downgrade", "charge_attempt")
+        status = await run.status()
+        assert status["next_step"]["type"] == "charge_attempt"
+        assert _close(_at(status["next_step"]), now + timedelta(hours=1))
+
+        # The pause timer (day 10) never fires.
+        await run.env.sleep(5 * DAY)
+        await _settle()
+        assert not any("pause ended" in s for s in _mode_changes(fakes))
+        assert len(_mode_changes(fakes)) == 3  # started, paused, resumed
+
+    await _run(env, fakes, test)
+
+
+async def test_extend_grace_moves_the_access_stages(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        before = run.last["next_step"]
+        assert before["type"] == "access_downgrade"
+
+        result = await run.act({"type": "extend_grace", "extra_days": 5})
+        assert result["next_step"]["type"] == "access_downgrade"
+        assert _at(result["next_step"]) == _at(before) + 5 * DAY
+        assert result["next_step"]["description"].endswith("(grace +5d)")
+        await run.writes(2)
+        assert run.last["next_step"] == result["next_step"]
+        entry = run.last["timeline"][0]
+        assert entry["type"] == "access_changed"
+        assert entry["summary"] == (
+            "Grace extended by 5 days by Dana Ortiz: read-only access now on day 12"
+        )
+        assert entry["data"]["moved"] == [
+            {"stage": "read_only", "from_day": 7, "to_day": 12},
+            {"stage": "locked", "from_day": 21, "to_day": 26},
+        ]
+
+        await run.env.sleep(8 * DAY)
+        await _settle()
+        assert fakes.called("set_access") == []
+
+        await run.env.sleep(4 * DAY + timedelta(hours=1))  # day 12
+        await run.writes(3)
+        assert fakes.called("set_access") == [(CASE_ID, "read_only")]
+        assert "on day 12" in run.last["timeline"][0]["summary"]
+        assert run.last["next_step"]["type"] == "access_downgrade"  # locked, now day 26
+        assert _at(run.last["next_step"]) == _at(before) + 19 * DAY
+
+    await _run(env, fakes, test)
+
+
+async def test_waive_restores_full_access_and_cancels_the_next_stage(
+    env: WorkflowEnvironment,
+) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await run.env.sleep(7 * DAY + timedelta(hours=1))
+        await run.writes(2)
+        assert run.last["access_stage"] == "read_only"
+
+        result = await run.act({"type": "waive", "waive": "access_downgrade"})
+        assert result["access_stage"] == "full"
+        assert fakes.called("set_access") == [(CASE_ID, "read_only"), (CASE_ID, "full")]
+        await run.writes(3)
+        assert run.last["access_stage"] == "full"
+        entry = run.last["timeline"][0]
+        assert entry["type"] == "access_changed"
+        assert (
+            entry["summary"] == "Access restored to full: Dana Ortiz waived the read-only downgrade"
+        )
+        assert entry["data"] == {
+            "from": "read_only",
+            "to": "full",
+            "cancelled_stage": "locked",
+            "waived": True,
+        }
+
+        # Locked (day 21) was cancelled.
+        await run.env.sleep(20 * DAY)
+        await _settle()
+        assert len(fakes.called("set_access")) == 2
+        assert (await run.status())["access_stage"] == "full"
+
+    await _run(env, fakes, test)
+
+
+async def test_waive_before_a_downgrade_cancels_it(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        result = await run.act({"type": "waive", "waive": "access_downgrade"})
+        assert result["access_stage"] == "full"
+        assert result["next_step"]["description"] == "Reduce access to locked"
+        await run.writes(2)
+        assert run.last["timeline"][0]["summary"] == (
+            "Dana Ortiz waived the read-only downgrade due on day 7; access stays full"
+        )
+        assert fakes.called("set_access") == []
+
+        await run.env.sleep(8 * DAY)
+        await _settle()
+        assert fakes.called("set_access") == []
+
+    await _run(env, fakes, test)
+
+
+async def test_waive_late_fee_changes_nothing(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        result = await run.act({"type": "waive", "waive": "late_fee"})
+        assert result == await run.status()
+        await _settle()
+        assert len(fakes.writes) == 1
+
+    await _run(env, fakes, test)
+
+
+async def test_duplicate_action_id_applies_once(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        pause = {"type": "pause", "pause_days": 3}
+        first = await run.act(pause, action_id="act_dup")
+        second = await run.act(pause, action_id="act_dup")
+        assert second == first
+        await run.writes(2)
+        await _settle()
+        assert len(fakes.writes) == 2
+
+        # Still the first answer once the state has moved on, not a rejection.
+        await run.act({"type": "resume"})
+        await run.writes(3)
+        assert await run.act(pause, action_id="act_dup") == first
+
+    await _run(env, fakes, test)
+
+
+async def test_validator_rejects_support_actions_the_state_does_not_allow(
+    env: WorkflowEnvironment,
+) -> None:
+    fakes = FakeActivities(SELF_SERVE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        resume = await run.rejection({"type": "resume"})
+        assert resume.type == "action_not_allowed"
+        assert resume.message == "resume is not available while the case is delegated."
+
+        await run.act({"type": "pause", "pause_days": 2})
+        pause = await run.rejection({"type": "pause", "pause_days": 2})
+        assert pause.type == "action_not_allowed"
+        assert pause.message == (
+            "pause is not available while the case is suspended (support_pause)."
+        )
+        await run.act({"type": "resume"})
+
+        await run.env.sleep(22 * DAY)  # read-only on day 7, locked on day 21
+        await _until(lambda: (CASE_ID, "locked") in fakes.called("set_access"), "locked")
+        locked = await run.rejection({"type": "extend_grace", "extra_days": 5})
+        assert locked.type == "action_not_allowed"
+        assert locked.message == "extend_grace is not available once access is locked."
+
+        writes = len(fakes.writes)
+        await _settle()
+        assert len(fakes.writes) == writes  # nothing rejected reached the case
+
+    await _run(env, fakes, test)
+
+
+async def test_validator_rejects_pause_while_suspended_for_owner_outreach(
+    env: WorkflowEnvironment,
+) -> None:
+    fakes = FakeActivities(ENTERPRISE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        pause = await run.rejection({"type": "pause", "pause_days": 3})
+        assert pause.type == "action_not_allowed"
+        assert pause.message == (
+            "pause is not available while the case is suspended (owner_outreach)."
+        )
+        # Resume is allowed: owner outreach isn't a dispute.
+        assert (await run.act({"type": "resume"}))["mode"] == "managed"
+
+    await _run(env, fakes, test)
+
+
+async def test_validator_rejects_when_no_access_change_is_pending(
+    env: WorkflowEnvironment,
+) -> None:
+    fakes = FakeActivities(NO_STAGES)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        extend = await run.rejection({"type": "extend_grace", "extra_days": 5})
+        assert extend.type == "nothing_to_extend"
+        assert extend.details[0]["errors"][0]["field"] == "extra_days"
+        waive = await run.rejection({"type": "waive", "waive": "access_downgrade"})
+        assert waive.type == "nothing_to_waive"
+        await _settle()
+        assert len(fakes.writes) == 1
 
     await _run(env, fakes, test)
