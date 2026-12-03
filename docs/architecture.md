@@ -180,6 +180,35 @@ recovers only through a `payment_succeeded` event. A Stripe adapter would:
   (unverified, see assumption A1);
 - pay the invoice by API with an idempotency key in managed mode.
 
+### Policy retry days and the provider's retries
+
+The two never run together; the case's mode decides which one applies.
+
+| Mode | Who retries | Policy `retry_schedule_days` |
+| --- | --- | --- |
+| Delegated | The provider (Stripe Smart Retries, on its own timing). The workflow waits for events. | Loaded, but nothing is scheduled from them. |
+| Managed | The workflow, through `PaymentProvider`, idempotent per attempt. | Each day becomes a charge timer, counted from the original failure. |
+| Suspended | Nobody. For Stripe, collection stops with `auto_advance=false`. | Not scheduled. |
+
+Switching modes:
+
+- **Into managed** (resume, a support pause ending, a promise date passing, or a
+  card update during outreach): one charge right away (an hour out for a resume
+  or card update), then only the retry days later than the current day. A
+  self-serve case (`[1, 3, 5, 7]`) that switches on day 4 charges on days 5 and 7;
+  one that switches on day 8 gets the single immediate charge and nothing more.
+- **Back to delegated** (owner logs no response): pending charges are dropped
+  and the provider takes over again.
+- **At the start:** the seeded segments start delegated (self-serve, managed) or
+  suspended (enterprise), so the retry days only apply after a switch to managed.
+
+This relies on assumption A1: that `auto_advance=false` stops Smart Retries and
+turning it back on resumes them. Resuming goes to managed rather than back to
+delegated, so the restart doesn't depend on A1. The other half is unproven too:
+if `auto_advance=false` doesn't stop Smart Retries, the provider and the workflow
+could both charge the same invoice. The workflow doesn't track the provider's
+retry schedule; a `provider_retry` next step in the seed data is display only.
+
 ## Auth (prototype)
 
 Every request carries `Authorization: Bearer dev-<persona>`. Personas and their

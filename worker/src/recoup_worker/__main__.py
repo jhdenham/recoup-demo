@@ -31,6 +31,9 @@ async def main() -> None:
         workflows=[RecoveryWorkflow],
         activities=activities.all(),
     )
+    logging.getLogger(__name__).info(
+        "Worker started: polling task queue %r on %s", TASK_QUEUE, settings.temporal_address
+    )
     try:
         await worker.run()
     finally:
