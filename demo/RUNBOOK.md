@@ -38,8 +38,14 @@ The root `.env` (copied from `.env.example`) must have:
 
 ```sh
 STRIPE_WEBHOOK_SECRET=whsec_local_demo   # without it the gateway rejects every webhook (400)
-DEMO_DAY_SECONDS=10                      # a policy day lasts 10s, so a 7-day promise is 70s
+DEMO_DAY_SECONDS=60                      # a policy day lasts a minute
 ```
+
+At 60s a day, Dana is reminded 3 minutes after the case opens and escalated (collection
+resumes) after 6, which leaves time to talk through the case before step 4. A promise dated
+**tomorrow** is due at 15:00 UTC tomorrow; each real hour until then takes 2.5s, so logged
+around 18:00-19:00 UTC (12-1pm CST) its timer fires after about 50s. The worker reads
+the setting at startup, and only timers set after a restart use the new value.
 
 Check: `grep -E '^(STRIPE_WEBHOOK_SECRET|DEMO_DAY_SECONDS)=' .env`. The Case API and the
 worker read `.env` at startup, so restart them after a change. `OPENAI_API_KEY` and
@@ -114,7 +120,10 @@ existing data never gets in the way.
 - Mode **Suspended · owner outreach**, access **Full**, flags *Repeat late payer, Usage
   declining, High value*. Timeline: "Recovery started suspended under policy 2026-11-28.1",
   then "Dana Ortiz alerted by email".
-- Next step: "Remind Dana Ortiz if no outreach is logged" (`owner_silence_days` = 3 → 30s).
+- Next step: "Remind Dana Ortiz if no outreach is logged" (`owner_silence_days` = 3 → 3 minutes).
+  **Log the promise (step 4) within about 6 minutes of `payment-failed`.** After that the
+  policy escalates to finance, switches to managed and starts charging, and the promise
+  arrives in the middle of that.
 - AI suggestion card: the recommendation and its reasons, which cite facts with dates.
   Advisory only; **Accept** / **Override** are recorded.
 - Temporal UI: open the workflow. The Timeline tab shows `get_snapshot`, `evaluate_policy`,
@@ -132,28 +141,29 @@ Promise to pay:
 - First enter a date **more than 14 days out** with any reason → red "Validation failed:
   Policy 2026-11-28.1 allows at most 14 days for the enterprise segment". Point: the
   workflow's Update **validator** rejected it before anything was recorded in history.
-- Then the default date (7 days out) → "Applied by the workflow (Update)". Mode becomes
-  **Suspended · promise to pay**, and the next step is "Resume collection in managed mode if
-  <date> passes unpaid", about 70s from now.
+- Then change the date to **tomorrow** (the form defaults to 7 days out, which would be a
+  7-minute wait) → "Applied by the workflow (Update)". Mode becomes **Suspended · promise to
+  pay**, and the next step is "Resume collection in managed mode if <date> passes unpaid",
+  about 50s from now.
 - Temporal UI → Event History: `WorkflowExecutionUpdateAccepted/Completed`, then
   `TimerStarted`. Point: a durable timer, not a cron job.
-- Fallback: `uv run demo/webhooks.py promise-to-pay` does the same as Dana.
+- Fallback: `uv run demo/webhooks.py promise-to-pay --days 1` does the same as Dana.
 
-**5. Kill the worker. You have about 70s from the promise.**
+**5. Kill the worker. You have about 50s from the promise.**
 - In terminal 4, press **Ctrl-C**. The console still loads (the Case API reads the store),
   and the Temporal UI still shows the workflow Running, with its timer pending.
-- Wait 15-20s, then start it again: `uv run python -m recoup_worker`.
+- Wait 10-15s, then start it again: `uv run python -m recoup_worker`.
 - Temporal UI → the **Workers** tab shows two workers over the run. If an activity was in
   flight when you killed the worker, the Timeline shows it retried after the restart. When
-  the promise date passes (about 70s), the timer fires on the new worker: the timeline says
+  the promise date passes (about 50s), the timer fires on the new worker: the timeline says
   "Promise to pay … passed unpaid: switched from suspended to managed and charging now",
   then the fake provider declines the charge. Point: state and timers live in Temporal, not
   in the worker.
 - **Wait for the timer to fire before step 6.** Step 6 opens a billing ticket, and a
   promise timer that fires while a ticket is open still switches to managed and charges
   (RECO-27), which contradicts the policy you just described. Once the case is in managed
-  mode, the next retry charge is due about 70s later, so do steps 6 and 7 together, within
-  a minute.
+  mode, the policy's next retry charge comes a few minutes later, so do steps 6 and 7
+  together.
 
 **6. New data arrives (the data pipeline). Only after the promise timer has fired.**
 `uv run demo/webhooks.py ingest-usage`, then `uv run demo/webhooks.py ingest-ticket`
@@ -202,7 +212,9 @@ billing ticket on Northwind) and `uv run demo/webhooks.py reset`.
 
 ## 7. Timings
 
-From the dry run on 2026-12-03 (`DEMO_DAY_SECONDS=10`, combined mode, MacBook):
+From the dry run on 2026-12-03 (`DEMO_DAY_SECONDS=10` then, combined mode, MacBook). At
+60s a day the commands-only story takes about a minute longer, almost all of it the
+promise timer:
 
 | Segment | Time |
 | --- | --- |
