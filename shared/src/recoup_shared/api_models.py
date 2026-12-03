@@ -817,6 +817,15 @@ class EventResult(BaseModel):
     unmatched_id: str | None = None
 
 
+class CustomerSnapshotAccountOwner(BaseModel):
+    """
+    The customer's account owner, so the workflow can name them on the timeline.
+    """
+
+    id: Annotated[str, Field(examples=["usr_owner_dana"])]
+    display_name: Annotated[str, Field(examples=["Dana Ortiz"])]
+
+
 class MeRole(StrEnum):
     account_owner = "account_owner"
     support_agent = "support_agent"
@@ -1112,6 +1121,12 @@ class CustomerSnapshot(BaseModel):
     as_of: AwareDatetime
     snapshot_hash: str
     facts: Annotated[list[Fact], Field(description="The newest fact of each type at `as_of`.")]
+    account_owner: Annotated[
+        CustomerSnapshotAccountOwner | None,
+        Field(
+            description="The customer's account owner, so the workflow can name them on the timeline."
+        ),
+    ] = None
     open_billing_ticket: bool | None = None
     late_payments_12m: Annotated[int | None, Field(ge=0)] = None
     stale: Annotated[

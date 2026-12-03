@@ -1811,6 +1811,13 @@ export interface components {
             snapshot_hash: string;
             /** @description The newest fact of each type at `as_of`. */
             facts: components["schemas"]["Fact"][];
+            /** @description The customer's account owner, so the workflow can name them on the timeline. */
+            account_owner?: {
+                /** @example usr_owner_dana */
+                id: string;
+                /** @example Dana Ortiz */
+                display_name: string;
+            };
             open_billing_ticket?: boolean;
             late_payments_12m?: number;
             /** @description `true` if any fact the AI needs is older than its freshness window; the workflow then uses rules only. */

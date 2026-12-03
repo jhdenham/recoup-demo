@@ -2588,6 +2588,13 @@ components:
           type: array
           description: The newest fact of each type at `as_of`.
           items: { $ref: '#/components/schemas/Fact' }
+        account_owner:
+          type: object
+          description: The customer's account owner, so the workflow can name them on the timeline.
+          required: [id, display_name]
+          properties:
+            id: { type: string, examples: [usr_owner_dana] }
+            display_name: { type: string, examples: [Dana Ortiz] }
         open_billing_ticket: { type: boolean }
         late_payments_12m: { type: integer, minimum: 0 }
         stale:

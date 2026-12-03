@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from recoup_shared import api_models
 
 from .db import TENANT_ID
-from .models import Customer, CustomerFact
+from .models import Customer, CustomerFact, User
 from .serialize import customer_model, fact_model, open_case_count
 
 
@@ -78,10 +78,16 @@ def build_snapshot(
         at = at.replace(tzinfo=UTC)
     customer_out = customer_model(customer, open_case_count(session, customer.id))
     facts = [fact_model(f) for f in latest_facts(session, customer.id, at)]
+    owner = session.get(User, customer.account_owner_id) if customer.account_owner_id else None
     return api_models.CustomerSnapshot(
         customer=customer_out,
         as_of=at,
         snapshot_hash=snapshot_hash(customer_out, facts),
         facts=facts,
+        account_owner=(
+            api_models.CustomerSnapshotAccountOwner(id=owner.id, display_name=owner.display_name)
+            if owner is not None
+            else None
+        ),
         stale=False,
     )

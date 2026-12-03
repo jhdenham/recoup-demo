@@ -20,6 +20,7 @@ def test_hero_snapshot(api: Api) -> None:
     snap = _snapshot(api, hero)
     assert snap["customer"]["segment"] == "enterprise"
     assert snap["customer"]["account_owner_id"] == "usr_owner_dana"
+    assert snap["account_owner"] == {"id": "usr_owner_dana", "display_name": "Dana Ortiz"}
     assert snap["customer"]["open_case_count"] == 1
     facts = {f["fact_type"]: f for f in snap["facts"]}
     assert set(facts) == {"payment", "support"}
