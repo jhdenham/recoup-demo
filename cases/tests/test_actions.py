@@ -31,12 +31,14 @@ PROMISE = {
 class FakeUpdate:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.payloads: list[Any] = []
         self.raises: Exception | None = None
 
     async def apply_action(self, client, workflow_id, payload, update_id):  # type: ignore[no-untyped-def]
         if self.raises:
             raise self.raises
         self.calls.append((payload.action.root.type, update_id))
+        self.payloads.append(payload)
         return RESULT
 
 
@@ -135,6 +137,26 @@ def test_prechecks(api: Api, fake: FakeUpdate) -> None:
     assert _act(api, api.case_id("halcyon"), PROMISE).status_code == 404
     assert _act(api, northwind, PROMISE, persona="finance").status_code == 403
     assert fake.calls == []
+
+
+def test_assign_owner_checks_the_new_owner(api: Api, fake: FakeUpdate) -> None:
+    northwind = api.case_id("northwind")
+    for owner_id in ("usr_nobody", "usr_support_priya"):
+        body = {"type": "assign_owner", "owner_id": owner_id, "reason": "Rebalancing"}
+        response = _act(api, northwind, body, persona="admin")
+        assert response.status_code == 422, response.text
+        problem = response.json()
+        assert problem["code"] == "unknown_owner"
+        assert problem["errors"][0]["field"] == "owner_id"
+    assert fake.calls == []
+
+    body = {"type": "assign_owner", "owner_id": "usr_owner_marco", "reason": "Rebalancing"}
+    response = _act(api, northwind, body, persona="admin")
+    assert response.status_code == 200, response.text
+    [payload] = fake.payloads
+    assert payload.owner_name == "Marco Bianchi"
+    last = api.get("admin", f"/v1/cases/{northwind}/timeline?order=desc&limit=1").json()["data"][0]
+    assert last["summary"] == "Sam Rivera assigned the case to Marco Bianchi"
 
 
 @pytest.mark.parametrize(

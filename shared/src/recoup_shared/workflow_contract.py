@@ -52,8 +52,13 @@ class RecoveryStart(BaseModel):
 
 
 class ApplyActionInput(BaseModel):
-    """The `apply_action` Update's argument."""
+    """The `apply_action` Update's argument.
+
+    `owner_name` is the new owner's display name for an `assign_owner` action: the Case API
+    checks the user exists and fills it in, because the worker can't read users.
+    """
 
     action_id: str
     action: ActionRequest
     actor: Actor
+    owner_name: str | None = None

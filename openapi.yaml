@@ -197,7 +197,9 @@ paths:
 
         Before asking the workflow, the API answers `409 action_not_allowed` for a resolved case
         or an action not offered in the case's current state (see `CaseDetail.allowed_actions`),
-        and `409 workflow_not_running` if the case has no running workflow. Applied and rejected
+        and `409 workflow_not_running` if the case has no running workflow. For `assign_owner`
+        it answers `422 unknown_owner` if `owner_id` isn't a user with role `account_owner`
+        (the workflow can't read users). Applied and rejected
         actions are both stored and audited; only applied ones appear on the timeline.
 
         The Temporal Update ID is derived from the `Idempotency-Key`, so a retried request

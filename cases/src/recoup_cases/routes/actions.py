@@ -24,7 +24,7 @@ from ..auth import CurrentUser, Principal, authorize, get_case_or_404
 from ..case_rules import allowed_actions
 from ..db import TENANT_ID, SessionDep
 from ..ids import new_id
-from ..models import Action, Case
+from ..models import Action, Case, User
 from ..pagination import DEFAULT_LIMIT, MAX_LIMIT, paginate
 from ..problems import ProblemError, problem_response, request_id_of
 from ..serialize import action_model
@@ -40,7 +40,7 @@ def update_id_for(client_id: str, key: str) -> str:
     return f"upd-{digest[:32]}"
 
 
-def describe(action: Any) -> str:
+def describe(action: Any, owner_name: str | None = None) -> str:
     """A timeline summary of an action, e.g. "logged an outcome: promise to pay by 2026-12-09"."""
     match action.type:
         case "start_outreach":
@@ -57,7 +57,7 @@ def describe(action: Any) -> str:
         case "waive":
             return f"waived the {action.waive.value.replace('_', ' ')}"
         case "assign_owner":
-            return f"assigned the case to {action.owner_id}"
+            return f"assigned the case to {owner_name or action.owner_id}"
     return action.type
 
 
@@ -106,6 +106,22 @@ def _precheck(session: Any, user: Principal, case: Case, action: Any) -> None:
         )
 
 
+def _new_owner(session: Any, owner_id: str) -> User:
+    """The user an `assign_owner` names, who must be an account owner (the worker can't
+    read users, so the API checks this before asking the workflow)."""
+    user = session.scalar(select(User).where(User.tenant_id == TENANT_ID, User.id == owner_id))
+    if user is None or user.role != "account_owner":
+        message = f"{owner_id} is not an account owner."
+        raise ProblemError(
+            422,
+            "unknown_owner",
+            "Validation failed",
+            message,
+            [{"field": "owner_id", "code": "unknown_owner", "message": message}],
+        )
+    return user
+
+
 @router.post("/v1/cases/{case_id}/actions")
 def create_case_action(
     case_id: str,
@@ -130,6 +146,9 @@ def create_case_action(
     case = get_case_or_404(session, user, case_id)
     action = body.root
     _precheck(session, user, case, action)
+    owner_name = None
+    if isinstance(action, api_models.AssignOwnerAction):
+        owner_name = _new_owner(session, action.owner_id).display_name
 
     actor = user.actor()
     params = {k: v for k, v in dumped.items() if k not in ("type", "reason")}
@@ -145,7 +164,7 @@ def create_case_action(
         temporal_ref=update_id_for(user.id, key),
         idempotency_key=key,
     )
-    payload = ApplyActionInput(action_id=row.id, action=body, actor=actor)
+    payload = ApplyActionInput(action_id=row.id, action=body, actor=actor, owner_name=owner_name)
     audit = {
         "actor": user,
         "action": f"case.action.{action.type}",
@@ -205,7 +224,7 @@ def create_case_action(
         [
             (
                 "action_recorded",
-                f"{user.display_name} {describe(action)}",
+                f"{user.display_name} {describe(action, owner_name)}",
                 actor.model_dump(mode="json", exclude_none=True),
                 {"action_id": row.id, "type": action.type, "reason": action.reason},
             )

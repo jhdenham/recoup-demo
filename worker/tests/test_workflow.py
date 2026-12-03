@@ -67,6 +67,7 @@ class FakeActivities:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.writes: list[dict[str, Any]] = []
         self.keys: list[str] = []
+        self.charge_status = "declined"
 
     @activity.defn(name="get_snapshot")
     async def get_snapshot(self, customer_id: str, policy_version: str) -> dict[str, Any]:
@@ -130,6 +131,8 @@ class FakeActivities:
     @activity.defn(name="charge")
     async def charge(self, invoice_id: str, amount: int, currency: str) -> dict[str, Any]:
         self.calls.append(("charge", (invoice_id, amount, currency)))
+        if self.charge_status == "succeeded":
+            return {"status": "succeeded", "decline_code": None}
         return {"status": "declined", "decline_code": "requires_payment_method"}
 
     def all(self) -> list[Any]:
@@ -216,12 +219,15 @@ class Run:
     async def signal(self, event: dict[str, Any]) -> None:
         await self.handle.signal(EVENT_SIGNAL, event)
 
-    async def act(self, action: dict[str, Any], action_id: str | None = None) -> dict[str, Any]:
+    async def act(
+        self, action: dict[str, Any], action_id: str | None = None, **extra: Any
+    ) -> dict[str, Any]:
         """Send `apply_action` the way the Case API does (a new Update ID every time)."""
         payload = {
             "action_id": action_id or f"act_{uuid.uuid4().hex[:16]}",
             "action": {"reason": "Logged from the test", **action},
             "actor": {"type": "user", "id": "usr_owner_dana", "display_name": "Dana Ortiz"},
+            **extra,
         }
         return await self.handle.execute_update(APPLY_ACTION_UPDATE, payload)
 
@@ -481,10 +487,9 @@ async def test_validator_rejects_bad_promises_and_unbuilt_actions(env: WorkflowE
         past = await run.rejection(_promise(today - timedelta(days=1)))
         assert past.type == "promise_date_in_past"
 
-        outreach = await run.rejection({"type": "start_outreach"})
-        assert outreach.type == "action_not_supported"
-        card = await run.rejection({"type": "log_outcome", "outcome": "card_updated"})
-        assert card.type == "action_not_supported"
+        write_off = await run.rejection({"type": "write_off", "amount": 100})
+        assert write_off.type == "action_not_supported"
+        assert write_off.message == "The recovery workflow can't apply write_off yet."
 
         # The limit itself is fine, and nothing rejected reached the case.
         assert len(fakes.writes) == 1
@@ -779,5 +784,254 @@ async def test_validator_rejects_when_no_access_change_is_pending(
         assert waive.type == "nothing_to_waive"
         await _settle()
         assert len(fakes.writes) == 1
+
+    await _run(env, fakes, test)
+
+
+# ── Owner actions ──
+
+NO_STAGES_ENTERPRISE = {**ENTERPRISE, "access_stages": []}
+MARCO = {"type": "assign_owner", "owner_id": "usr_owner_marco"}
+
+
+def _outcome(outcome: str) -> dict[str, Any]:
+    return {"type": "log_outcome", "outcome": outcome}
+
+
+async def test_start_outreach_holds_and_restarts_the_reminder(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await run.env.sleep(DAY)
+        now = await run.env.get_current_time()
+
+        result = await run.act({"type": "start_outreach", "channel": "phone"})
+        assert result["mode"] == "suspended"
+        assert result["next_step"]["type"] == "owner_reminder"
+        assert _close(_at(result["next_step"]), now + 3 * DAY)
+        assert "no outcome is logged" in result["next_step"]["description"]
+
+        await run.writes(2)
+        assert run.last["mode"] == "suspended"
+        assert run.last["suspension_reason"] == "owner_outreach"
+        assert run.last["next_step"] == result["next_step"]
+        assert run.last["timeline"][0]["type"] == "mode_changed"
+        assert run.last["timeline"][0]["summary"] == (
+            "Dana Ortiz started outreach by phone. Automated messages are held."
+        )
+        assert "owner_id" not in run.last  # the owner didn't change
+
+        # The day-3 reminder was restarted: nothing on day 3, a reminder on day 4.
+        await run.env.sleep(2 * DAY + timedelta(hours=12))
+        await _settle()
+        assert len(fakes.called("notify_owner")) == 1
+        await run.env.sleep(DAY)
+        await run.writes(3)
+        assert "no outcome logged" in run.last["timeline"][0]["summary"]
+        assert len(fakes.called("notify_owner")) == 2
+        assert fakes.called("charge") == []
+
+    await _run(env, fakes, test)
+
+
+async def test_card_updated_switches_to_managed_and_a_charge_recovers(
+    env: WorkflowEnvironment,
+) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+    fakes.charge_status = "succeeded"
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        now = await run.env.get_current_time()
+
+        result = await run.act(_outcome("card_updated"))
+        assert result["mode"] == "managed"
+        assert result["next_step"]["type"] == "charge_attempt"
+        assert _close(_at(result["next_step"]), now + timedelta(hours=1))
+        await run.writes(2)
+        assert run.last["mode"] == "managed"
+        assert run.last["suspension_reason"] is None
+        assert run.last["timeline"][0]["summary"].startswith(
+            "Dana Ortiz logged that the card was updated: switched from suspended to managed"
+        )
+
+        await run.env.sleep(timedelta(hours=1, minutes=5))
+        result = await run.handle.result()
+        assert result["resolution"] == "recovered"
+        assert fakes.called("charge") == [("in_hero", 1_200_000, "usd")]
+        assert run.last["state"] == "resolved"
+        assert run.last["timeline"][-1]["type"] == "case_resolved"
+
+    await _run(env, fakes, test)
+
+
+async def test_card_updated_restarts_the_silence_timer(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await run.env.sleep(2 * DAY)
+        await run.act(_outcome("card_updated"))
+        await run.writes(2)
+
+        # The charge (an hour out) is declined; the day-3 reminder moved to day 5.
+        await run.env.sleep(2 * DAY)
+        await _settle()
+        assert len(fakes.called("charge")) == 1
+        assert len(fakes.called("notify_owner")) == 1
+        await run.env.sleep(DAY + timedelta(hours=1))
+        await _until(lambda: len(fakes.called("notify_owner")) == 2, "the reminder")
+
+    await _run(env, fakes, test)
+
+
+async def test_dispute_suspends_keeps_access_and_notifies_support(
+    env: WorkflowEnvironment,
+) -> None:
+    fakes = FakeActivities(SELF_SERVE)  # read-only due on day 7
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        result = await run.act(_outcome("dispute"))
+        close = {
+            "type": "close",
+            "at": None,
+            "description": "Routed to support; access kept while disputed",
+        }
+        assert result == {"mode": "suspended", "access_stage": "full", "next_step": close}
+
+        await run.writes(2)
+        assert run.last["suspension_reason"] == "dispute"
+        assert run.last["next_step"] == close
+        assert [e["type"] for e in run.last["timeline"]] == ["mode_changed", "notice_sent"]
+        assert "logged a dispute" in run.last["timeline"][0]["summary"]
+        assert run.last["timeline"][1]["summary"] == "Support notified of the dispute (simulated)"
+
+        # Access is kept and nothing is charged while disputed; resume isn't offered.
+        await run.env.sleep(10 * DAY)
+        await _settle()
+        assert fakes.called("set_access") == []
+        assert fakes.called("charge") == []
+        assert len(fakes.writes) == 2
+        resume = await run.rejection({"type": "resume"})
+        assert resume.type == "action_not_allowed"
+
+    await _run(env, fakes, test)
+
+
+async def test_dispute_stops_the_owner_reminders(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await run.act(_outcome("dispute"))
+        await run.writes(2)
+        await run.env.sleep(10 * DAY)
+        await _settle()
+        assert len(fakes.called("notify_owner")) == 1  # only the first alert
+        assert (await run.status())["mode"] == "suspended"
+
+    await _run(env, fakes, test)
+
+
+async def test_churn_risk_notifies_finance_and_changes_nothing(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        before = await run.status()
+        assert await run.act(_outcome("churn_risk")) == before
+
+        await run.writes(2)
+        assert [(e["type"], e["summary"]) for e in run.last["timeline"]] == [
+            ("notice_sent", "Dana Ortiz flagged churn risk; finance notified (simulated)")
+        ]
+        first = fakes.writes[0]
+        for field in ("mode", "suspension_reason", "access_stage", "next_step"):
+            assert run.last[field] == first[field]
+
+        # The timers didn't move: the day-3 reminder still fires.
+        await run.env.sleep(3 * DAY + timedelta(hours=1))
+        await _until(lambda: len(fakes.called("notify_owner")) == 2, "the reminder")
+
+    await _run(env, fakes, test)
+
+
+async def test_no_response_returns_to_delegated(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(NO_STAGES_ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        result = await run.act(_outcome("no_response"))
+        assert result["mode"] == "delegated"
+        assert result["next_step"]["type"] == "provider_retry"
+        await run.writes(2)
+        assert run.last["mode"] == "delegated"
+        assert run.last["suspension_reason"] is None
+        assert run.last["timeline"][0]["summary"] == (
+            "Dana Ortiz logged no response: switched from suspended to delegated; "
+            "the payment provider retries"
+        )
+
+        # No owner reminder or escalation, and the workflow doesn't charge.
+        await run.env.sleep(10 * DAY)
+        await _settle()
+        assert len(fakes.called("notify_owner")) == 1
+        assert fakes.called("charge") == []
+        assert len(fakes.writes) == 2
+
+    await _run(env, fakes, test)
+
+
+async def test_assign_owner_writes_the_owner_and_alerts_them(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        assert "owner_id" not in run.last
+        await run.env.sleep(DAY)
+        now = await run.env.get_current_time()
+
+        result = await run.act(MARCO, owner_name="Marco Bianchi")
+        assert result["next_step"]["type"] == "owner_reminder"
+        assert "Marco Bianchi" in result["next_step"]["description"]
+        assert _close(_at(result["next_step"]), now + 3 * DAY)
+        [_, (_, alert)] = fakes.called("notify_owner")
+        assert alert.startswith("Marco Bianchi: Dana Ortiz assigned you Northwind Analytics's")
+
+        await run.writes(2)
+        assert run.last["owner_id"] == "usr_owner_marco"
+        entry = run.last["timeline"][0]
+        assert entry["type"] == "owner_alerted"
+        assert entry["summary"] == (
+            "Marco Bianchi alerted by email and Slack: now owns the case (was Dana Ortiz)"
+        )
+        assert entry["data"]["previous_owner_id"] == "usr_owner_dana"
+
+        # The reminder goes to Marco, three days after he got the case.
+        await run.env.sleep(3 * DAY + timedelta(hours=1))
+        await run.writes(3)
+        assert run.last["timeline"][0]["summary"].startswith("Marco Bianchi reminded")
+        assert run.last["owner_id"] == "usr_owner_marco"
+
+        again = await run.rejection(MARCO)
+        assert again.type == "action_not_allowed"
+        assert again.message == f"Marco Bianchi already owns case {CASE_ID}."
+
+    await _run(env, fakes, test)
+
+
+async def test_duplicate_owner_action_applies_once(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        first = await run.act(MARCO, action_id="act_dup", owner_name="Marco Bianchi")
+        assert await run.act(MARCO, action_id="act_dup", owner_name="Marco Bianchi") == first
+        await run.writes(2)
+        await _settle()
+        assert len(fakes.writes) == 2
+        assert len(fakes.called("notify_owner")) == 2  # the first alert, then Marco's
 
     await _run(env, fakes, test)

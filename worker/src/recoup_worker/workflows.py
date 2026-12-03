@@ -15,11 +15,11 @@ Actions: the `apply_action` Update. Its validator refuses what the workflow can'
 its current state (any action on a resolved case, a promise date in the past or beyond the
 policy's `max_promise_days`, a pause while suspended, a resume while not suspended or
 suspended for a dispute, a grace extension once access is locked or with no access change
-pending, and action types not built yet). It repeats the Case API's checks because the case
-row can lag behind the workflow. The handler changes the workflow's state and returns its
-status; the main loop writes the change to the case, so the Update never calls back into
-the Case API while the API is still waiting for it. Each `action_id` is applied once: a
-duplicate gets the result the first one returned.
+pending, an owner change to the current owner, and action types not built yet). It
+repeats the Case API's checks because the case row can lag behind the workflow. The handler
+changes the workflow's state and returns its status; the main loop writes the change to the
+case, so the Update never calls back into the Case API while the API is still waiting for it.
+Each `action_id` is applied once: a duplicate gets the result the first one returned.
 
 Promise to pay: the case is suspended until 15:00 UTC on the promise date (compressed like
 every other wait), then collection resumes in managed mode with a charge attempt. A
@@ -35,7 +35,21 @@ Support actions:
   it's entitlements, not the Case API) and cancels the next pending access stage;
   `late_fee` is recorded by the Case API only (no fee model yet).
 
-Not here yet: the remaining actions, and the `facts_changed` signal and assessment.
+Owner actions:
+- `start_outreach`: suspended (`owner_outreach`), automated messages and charges held, and
+  the owner silence timer (reminder, then escalation) restarted from now.
+- `log_outcome`:
+  - `card_updated`: as for `resume` (managed, a charge attempt an hour out), and the
+    silence timer restarted.
+  - `dispute`: suspended (`dispute`), access kept, support notified (simulated, on the
+    timeline); the silence timer stops and the next step is `close`, with no time.
+  - `churn_risk`: finance notified (simulated, on the timeline); nothing else changes.
+  - `no_response`: back to delegated (the provider retries); the silence timer stops.
+- `assign_owner`: the Case API has checked the user is an account owner and passes their
+  name. The workflow writes the new `owner_id`, alerts the new owner, and points a pending
+  silence timer at them (restarted from now).
+
+Not here yet: `write_off`, and the `facts_changed` signal and assessment.
 """
 
 import asyncio
@@ -51,6 +65,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from recoup_shared.api_models import (
+        AssignOwnerAction,
         CustomerSnapshot,
         DomainEvent,
         DomainEventType,
@@ -61,6 +76,7 @@ with workflow.unsafe.imports_passed_through():
         PolicyDecision,
         ResumeAction,
         SegmentPolicy,
+        StartOutreachAction,
         WaiveAction,
         WaiveActionWaive,
     )
@@ -100,6 +116,11 @@ RESUME_CHARGE_DAYS = 1 / 24
 
 # When on the promise date a promise to pay falls due (as in the mock: 15:00 UTC).
 PROMISE_TIME = time(15, 0, tzinfo=UTC)
+
+# The owner silence period when the policy doesn't set one (as in the mock).
+DEFAULT_SILENCE_DAYS = 3
+
+_SILENCE = ("owner_reminder", "owner_escalation")
 
 _STAGE_LABELS = {"full": "full", "read_only": "read-only", "locked": "locked"}
 
@@ -164,6 +185,10 @@ class RecoveryWorkflow:
         self._paused = False
         self._owner_outreach = False
         self._owner_name = "The account owner"
+        self._owner_id: str | None = None
+        self._owner_assigned = False  # write `owner_id` once an assign_owner has changed it
+        self._awaiting = "outreach"  # what the owner reminder says is missing
+        self._silence_days = DEFAULT_SILENCE_DAYS
         self._customer_name = self._start.customer_id
         self._retry_days: list[int] = []
         self._steps: list[Step] = []
@@ -212,9 +237,13 @@ class RecoveryWorkflow:
             self._extend_grace(action.extra_days, who)
         elif isinstance(action, WaiveAction):
             await self._waive(action.waive, who)
+        elif isinstance(action, StartOutreachAction):
+            self._start_outreach(str(action.channel or "email"), who)
+        elif isinstance(action, AssignOwnerAction):
+            await self._assign_owner(action.owner_id, request.owner_name or action.owner_id, who)
         else:
-            assert isinstance(action, LogOutcomeAction) and action.promise_date is not None
-            self._promise(action.promise_date, who)
+            assert isinstance(action, LogOutcomeAction)
+            self._log_outcome(action, who)
         result = self.get_status()
         self._applied[action_id] = result
         self._applying.discard(action_id)
@@ -239,14 +268,19 @@ class RecoveryWorkflow:
             if self._state != "pending_start":  # else the handler checks once it's known
                 self._check_support_action(action)
             return
-        if not (
-            isinstance(action, LogOutcomeAction)
-            and action.outcome == LogOutcomeActionOutcome.promise_to_pay
-        ):
-            name = action.type
-            if isinstance(action, LogOutcomeAction):
-                name = f"log_outcome ({action.outcome.value})"
-            _reject("action_not_supported", f"The recovery workflow can't apply {name} yet.")
+        if isinstance(action, StartOutreachAction):
+            return
+        if isinstance(action, AssignOwnerAction):
+            if self._state != "pending_start" and action.owner_id == self._owner_id:
+                _reject(
+                    "action_not_allowed",
+                    f"{self._owner_name} already owns case {self._start.case_id}.",
+                )
+            return
+        if not isinstance(action, LogOutcomeAction):
+            _reject("action_not_supported", f"The recovery workflow can't apply {action.type} yet.")
+        if action.outcome != LogOutcomeActionOutcome.promise_to_pay:
+            return
         if action.promise_date is None:
             _reject(
                 "promise_date_required",
@@ -364,11 +398,14 @@ class RecoveryWorkflow:
         self._day_seconds = float(terms["day_seconds"])
         self._segment = decision.segment.value
         self._max_promise_days = segment_policy.max_promise_days
+        self._silence_days = segment_policy.owner_silence_days or DEFAULT_SILENCE_DAYS
         self._started_at = workflow.now()
 
         customer = snapshot.customer
         self._customer_name = customer.display_name
+        self._owner_id = customer.account_owner_id
         if snapshot.account_owner is not None:
+            self._owner_id = snapshot.account_owner.id
             self._owner_name = snapshot.account_owner.display_name
         elif customer.account_owner_id:
             self._owner_name = customer.account_owner_id
@@ -649,12 +686,128 @@ class RecoveryWorkflow:
             )
         )
 
+    def _log_outcome(self, action: LogOutcomeAction, who: str) -> None:
+        outcome = action.outcome
+        if outcome == LogOutcomeActionOutcome.promise_to_pay:
+            assert action.promise_date is not None  # the validator made sure
+            self._promise(action.promise_date, who)
+        elif outcome == LogOutcomeActionOutcome.card_updated:
+            self._resume(f"{who} logged that the card was updated")
+            self._restart_silence()
+        elif outcome == LogOutcomeActionOutcome.dispute:
+            self._dispute(who)
+        elif outcome == LogOutcomeActionOutcome.churn_risk:
+            # Nothing changes but the record: finance hears about it (simulated).
+            self._unwritten.append(
+                (
+                    "notice_sent",
+                    f"{who} flagged churn risk; finance notified (simulated)",
+                    {"outcome": "churn_risk", "notified": "finance", "simulated": True},
+                )
+            )
+        else:
+            self._no_response(who)
+
+    def _start_outreach(self, channel: str, who: str) -> None:
+        """The owner is reaching out: hold automated messages and charges, and remind them
+        if no outcome is logged within the silence period."""
+        self._drop("charge", "pause", "promise")
+        self._paused = False
+        self._promise_date = None
+        previous = (self._mode, self._suspension_reason)
+        self._mode, self._suspension_reason = "suspended", "owner_outreach"
+        self._awaiting = "outcome"
+        self._restart_silence()
+        self._unwritten.append(
+            (
+                "mode_changed",
+                f"{who} started outreach by {channel}. Automated messages are held.",
+                {
+                    "from": previous[0],
+                    "to": "suspended",
+                    "previous_suspension_reason": previous[1],
+                    "suspension_reason": "owner_outreach",
+                    "channel": channel,
+                },
+            )
+        )
+
+    def _dispute(self, who: str) -> None:
+        """Support takes over: collection suspended, access kept, no owner reminders."""
+        self._drop(*_SILENCE, "charge", "pause", "promise")
+        self._paused = False
+        self._promise_date = None
+        previous = (self._mode, self._suspension_reason)
+        self._mode, self._suspension_reason = "suspended", "dispute"
+        self._unwritten += [
+            (
+                "mode_changed",
+                f"Collection suspended: {who} logged a dispute. Access is kept while disputed.",
+                {
+                    "from": previous[0],
+                    "to": "suspended",
+                    "previous_suspension_reason": previous[1],
+                    "suspension_reason": "dispute",
+                },
+            ),
+            (
+                "notice_sent",
+                "Support notified of the dispute (simulated)",
+                {"outcome": "dispute", "notified": "support", "simulated": True},
+            ),
+        ]
+
+    def _no_response(self, who: str) -> None:
+        """Back to delegated: the payment provider retries on its own schedule."""
+        self._drop(*_SILENCE, "charge", "pause", "promise")
+        self._paused = False
+        self._promise_date = None
+        previous = (self._mode, self._suspension_reason)
+        self._mode, self._suspension_reason = "delegated", None
+        self._unwritten.append(
+            (
+                "mode_changed",
+                f"{who} logged no response: switched from {previous[0]} to delegated; "
+                "the payment provider retries",
+                {
+                    "from": previous[0],
+                    "to": "delegated",
+                    "previous_suspension_reason": previous[1],
+                },
+            )
+        )
+
+    async def _assign_owner(self, owner_id: str, name: str, who: str) -> None:
+        """Make `owner_id` the case's owner, alert them, and point the silence timer at them."""
+        previous_id, previous_name = self._owner_id, self._owner_name
+        self._owner_id, self._owner_name = owner_id, name
+        self._owner_assigned = True
+        if any(s.kind in _SILENCE for s in self._steps):
+            self._restart_silence()
+        channels = await self._notify(
+            f"{name}: {who} assigned you {self._customer_name}'s case "
+            f"({_money(self._amount_due, self._currency)} due, invoice "
+            f"{self._start.event.invoice_id}). Recovery is {self._mode}. "
+            f"Case {self._start.case_id}."
+        )
+        self._unwritten.append(
+            (
+                "owner_alerted",
+                f"{name} alerted by {_join(channels)}: now owns the case (was {previous_name})",
+                {
+                    "channels": channels,
+                    "owner_id": owner_id,
+                    "previous_owner_id": previous_id,
+                },
+            )
+        )
+
     # ── Timers ──
 
     async def _run_step(self, step: Step) -> None:
         if step.kind == "owner_reminder":
             channels = await self._notify(
-                f"Reminder for {self._owner_name}: no outreach logged for "
+                f"Reminder for {self._owner_name}: no {self._awaiting} logged for "
                 f"{self._customer_name} after {step.day} days. Case {self._start.case_id}."
             )
             await self._write(
@@ -662,7 +815,7 @@ class RecoveryWorkflow:
                     (
                         "owner_alerted",
                         f"{self._owner_name} reminded by {_join(channels)}: "
-                        f"no outreach logged after {step.day} days",
+                        f"no {self._awaiting} logged after {step.day} days",
                         {"channels": channels, "day": step.day},
                     )
                 ]
@@ -759,6 +912,28 @@ class RecoveryWorkflow:
             if day > after_day:
                 self._schedule("charge", day, "Charge the saved payment method")
 
+    def _drop(self, *kinds: str) -> None:
+        self._steps = [s for s in self._steps if s.kind not in kinds]
+
+    def _restart_silence(self) -> None:
+        """Remind the owner after the silence period from now, and escalate after twice it."""
+        self._drop(*_SILENCE)
+        reminder, escalation = self._at(self._silence_days), self._at(2 * self._silence_days)
+        self._steps += [
+            Step(
+                "owner_reminder",
+                self._day_of(reminder),
+                reminder,
+                f"Remind {self._owner_name} if no {self._awaiting} is logged",
+            ),
+            Step(
+                "owner_escalation",
+                self._day_of(escalation),
+                escalation,
+                f"Escalate to finance and resume collection if {self._owner_name} stays silent",
+            ),
+        ]
+
     def _day_of(self, at: datetime) -> int:
         """The policy day (counted from the start) that `at` falls on."""
         assert self._started_at is not None
@@ -795,6 +970,12 @@ class RecoveryWorkflow:
                 "type": _NEXT_STEP_TYPES[step.kind],
                 "at": step.at.isoformat(),
                 "description": step.description,
+            }
+        if self._mode == "suspended" and self._suspension_reason == "dispute":
+            return {
+                "type": "close",
+                "at": None,
+                "description": "Routed to support; access kept while disputed",
             }
         if self._paused:
             return {
@@ -839,6 +1020,8 @@ class RecoveryWorkflow:
             body["amount_due"] = self._amount_due
         if self._resolution is not None:
             body["resolution"] = self._resolution
+        if self._owner_assigned:
+            body["owner_id"] = self._owner_id
         # Deterministic per run and version: a retried write replays instead of conflicting.
         key = f"{workflow.info().run_id}:{self._expected_version}"
         case = await self._act(RecoveryActivities.write_state, self._start.case_id, key, body)
