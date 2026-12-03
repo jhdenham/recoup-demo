@@ -130,7 +130,22 @@ class RecoveryActivities:
 
     @activity.defn(name="set_access")
     async def set_access(self, case_id: str, stage: str) -> None:
-        """Fake entitlements: log the change. The workflow records it on the timeline."""
+        """Fake entitlements: log the change. The workflow records it on the timeline.
+
+        This is where an access decision leaves the workflow, but nothing tells the
+        product yet. How the product hears about it would be chosen per product by
+        configuration settings that don't exist yet:
+
+        - direct: call the product's entitlements API from here, under this activity's
+          retries (assumption A5);
+        - polling: do nothing here; the product reads `access_stage` from the Case API;
+        - webhooks: emit a signed `case.access_changed` to subscribed URLs (stubbed in
+          the contract);
+        - event stream: publish the same event to a stream (not in the contract yet).
+
+        See "Nothing tells the product about decisions yet" in
+        docs/assumptions-and-next-steps.md.
+        """
         log.info("Entitlements for case %s set to %s (simulated)", case_id, stage)
 
     @activity.defn(name="charge")

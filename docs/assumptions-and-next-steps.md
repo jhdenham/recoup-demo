@@ -30,8 +30,8 @@ Three things to know when reading this:
 | CSV import with dry run, unmatched queue and linking (`context_changed` signal when a case moves customer) | Built (runs inline, not as an `ImportWorkflow`; ignoring a record is stubbed) |
 | Assessment and recommendation from the snapshot: rules always, optional LLM behind an adapter layer, accept/override audited | Built (rules only unless `LLM_PROVIDER` and a key are set) |
 | LLM call metering: outcome, latency, tokens and cost per call in `llm_calls` | Built (reporting with SQL; no read API) |
-| Policy drafts and publishing | In progress |
-| Outbound case webhooks | In progress |
+| Policy drafts and publishing | Not built (stubbed; policies change only through the seed today) |
+| Telling the product and other systems about decisions (access, resolution) | Not built: entitlements are simulated, outbound webhooks are stubbed, no event stream |
 
 Operations the contract defines but the prototype doesn't implement answer with
 their example response and `X-Stub: true`, or `501` for planned ones. The
@@ -83,6 +83,26 @@ their example response and `X-Stub: true`, or `501` for planned ones. The
   left in `pending_start`, Continue-As-New for very long cases, recovery metrics
   and holdout analysis, the ops copilot, customer merge, batch rollback, and
   chargeback response.
+- **Nothing tells the product about decisions yet.** The workflow decides access
+  (stages per policy, never reduced while suspended, `full` again on payment or a
+  waive) and records it, but the `set_access` activity that would apply it only logs
+  "(simulated)". A product, CRM or warehouse can learn a case's decisions three ways;
+  none is built:
+  - **Direct API calls (polling).** The product reads `GET /v1/cases` and
+    `GET /v1/cases/{id}` (`state`, `resolution`, `access_stage`) on a schedule. The
+    reads exist, but there's no product-facing scope, change feed or "changed since"
+    filter, so polling means rereading cases.
+  - **Webhooks.** Signed `case.opened`, `case.mode_changed`, `case.access_changed`,
+    `case.resolved` and other events to subscribed URLs, sent from an activity with
+    Temporal's retries. The events and `/v1/webhook-subscriptions` are in the
+    contract, but the endpoints answer with stubs and nothing is sent.
+  - **Event streams.** The same lifecycle events published to a stream (for example
+    Kafka or Kinesis) for systems that consume many cases at once. Not in the
+    contract yet.
+
+  Separately, `set_access` could call the product's entitlements API directly
+  (A5), keeping access changes under the workflow's control and retries. Which of
+  these the product uses is a decision for the pilot company.
 - **Local only.** It runs on one machine against the Temporal dev server, with no
   deployment pipeline, monitoring or alerting.
 
@@ -110,8 +130,9 @@ In order, with what each settles:
    rate, recovery rate, RevOps time and wrongful lockouts (B2 to B4). Interview
    RevOps, account managers, support and finance.
 3. **Confirm the data and systems.** The CRM's owner and segment fields (A4), the
-   product's access API (A5), webhooks pointed at the gateway (A3), and sign-off
-   on LLM data use (A8).
+   product's access API (A5) and how the product should hear about decisions
+   (direct calls, webhooks or an event stream), webhooks pointed at the gateway
+   (A3), and sign-off on LLM data use (A8).
 4. **Make the platform decision.** Temporal Cloud or self-hosted (A6); confirm
    run cost (B5).
 5. **Harden the slice for production.** The Stripe adapter, real integrations,
