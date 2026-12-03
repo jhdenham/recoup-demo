@@ -11,30 +11,45 @@ JSON objects and are validated with the contract models.
 Timers: the policy speaks in days after the failure. A policy day lasts `DEMO_DAY_SECONDS`
 seconds (read once, by an activity, so replay never depends on the worker's settings).
 
-Not here yet: the `apply_action` Update and promise timer, and the `facts_changed`
-signal and assessment.
+Actions: the `apply_action` Update. Its validator refuses what the workflow can't do in
+its current state (any action on a resolved case, a promise date in the past or beyond the
+policy's `max_promise_days`, and action types not built yet). The handler changes the
+workflow's state and returns its status; the main loop writes the change to the case, so
+the Update never calls back into the Case API while the API is still waiting for it.
+
+Promise to pay: the case is suspended until 15:00 UTC on the promise date (compressed like
+every other wait), then collection resumes in managed mode with a charge attempt. A
+payment in the meantime resolves the case as usual.
+
+Not here yet: the other actions, and the `facts_changed` signal and assessment.
 """
 
 import contextlib
+import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any, NoReturn
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from recoup_shared.api_models import (
         CustomerSnapshot,
         DomainEvent,
         DomainEventType,
+        LogOutcomeAction,
+        LogOutcomeActionOutcome,
         PolicyDecision,
         SegmentPolicy,
     )
     from recoup_shared.workflow_contract import (
+        APPLY_ACTION_UPDATE,
         EVENT_SIGNAL,
         STATUS_QUERY,
         WORKFLOW_TYPE,
+        ApplyActionInput,
         RecoveryStart,
     )
 
@@ -56,7 +71,11 @@ _NEXT_STEP_TYPES = {
     "owner_escalation": "resume_collection",
     "access": "access_downgrade",
     "charge": "charge_attempt",
+    "promise": "resume_collection",
 }
+
+# When on the promise date a promise to pay falls due (as in the mock: 15:00 UTC).
+PROMISE_TIME = time(15, 0, tzinfo=UTC)
 
 _STAGE_LABELS = {"full": "full", "read_only": "read-only", "locked": "locked"}
 
@@ -67,7 +86,7 @@ Entry = tuple[str, str, dict[str, Any] | None]  # (timeline type, summary, data)
 class Step:
     """A timer: something the workflow does `day` policy days after the failure."""
 
-    kind: str  # owner_reminder | owner_escalation | access | charge
+    kind: str  # owner_reminder | owner_escalation | access | charge | promise
     day: int
     at: datetime
     description: str
@@ -81,6 +100,13 @@ def _money(amount: int | None, currency: str) -> str:
 
 def _join(channels: list[str]) -> str:
     return " and ".join(channels) if len(channels) <= 2 else ", ".join(channels)
+
+
+def _reject(code: str, message: str, error: tuple[str, str, str] | None = None) -> NoReturn:
+    """Refuse an Update the way the contract says: the Case API answers 422 with `code`,
+    `message` as its detail, and `error` (field, code, message) in its `errors`."""
+    errors = [dict(zip(("field", "code", "message"), error, strict=True))] if error else []
+    raise ApplicationError(message, {"errors": errors}, type=code)
 
 
 @workflow.defn(name=WORKFLOW_TYPE)
@@ -114,6 +140,10 @@ class RecoveryWorkflow:
         self._steps: list[Step] = []
         self._started_at: datetime | None = None
         self._day_seconds = 86400.0
+        self._segment = ""
+        self._max_promise_days = 0
+        self._promise_date: date | None = None
+        self._unwritten: list[Entry] = []  # changes made by an Update, for the main loop to write
 
     # ── Contract: signal and query ──
 
@@ -125,6 +155,66 @@ class RecoveryWorkflow:
         self._seen.add(event.event_id)
         self._pending.append(event)
 
+    @workflow.update(name=APPLY_ACTION_UPDATE)
+    async def apply_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # An Update can arrive before the policy is loaded; check again once it is.
+        await workflow.wait_condition(lambda: self._state != "pending_start")
+        self._check_action(payload)
+        request = ApplyActionInput.model_validate(payload)
+        action = request.action.root
+        assert isinstance(action, LogOutcomeAction) and action.promise_date is not None
+        self._promise(action.promise_date, request.actor.display_name or request.actor.id)
+        return self.get_status()
+
+    @apply_action.validator
+    def validate_action(self, payload: dict[str, Any]) -> None:
+        self._check_action(payload)
+
+    def _check_action(self, payload: dict[str, Any]) -> None:
+        request = ApplyActionInput.model_validate(payload)
+        action = request.action.root
+        if self._state == "resolved":
+            _reject(
+                "action_not_allowed",
+                f"Case {self._start.case_id} is resolved ({self._resolution}); "
+                "no further actions are accepted.",
+            )
+        if not (
+            isinstance(action, LogOutcomeAction)
+            and action.outcome == LogOutcomeActionOutcome.promise_to_pay
+        ):
+            name = action.type
+            if isinstance(action, LogOutcomeAction):
+                name = f"log_outcome ({action.outcome.value})"
+            _reject("action_not_supported", f"The recovery workflow can't apply {name} yet.")
+        if action.promise_date is None:
+            _reject(
+                "promise_date_required",
+                "A promise to pay needs a date.",
+                ("promise_date", "required", "A promise to pay needs a date."),
+            )
+        if self._state == "pending_start":
+            return  # the limit isn't known yet; the handler checks again
+        days = (action.promise_date - workflow.now().date()).days
+        if days < 0:
+            _reject(
+                "promise_date_in_past",
+                "The promise date must be today or later.",
+                ("promise_date", "in_past", "The promise date must be today or later."),
+            )
+        if days > self._max_promise_days:
+            _reject(
+                "promise_date_beyond_limit",
+                "The promise date is past the policy limit.",
+                (
+                    "promise_date",
+                    "max_days_exceeded",
+                    f"Policy {self._start.policy_version} allows at most "
+                    f"{self._max_promise_days} days for the "
+                    f"{self._segment.replace('_', '-')} segment (this is {days}).",
+                ),
+            )
+
     @workflow.query(name=STATUS_QUERY)
     def get_status(self) -> dict[str, Any]:
         return {"mode": self._mode, "access_stage": self._access, "next_step": self._next_step()}
@@ -135,6 +225,10 @@ class RecoveryWorkflow:
     async def run(self, start: dict[str, Any]) -> dict[str, Any]:
         await self._begin()
         while self._state != "resolved":
+            if self._unwritten:
+                timeline, self._unwritten = self._unwritten, []
+                await self._write(timeline)
+                continue
             if self._pending:
                 await self._handle(self._pending.pop(0))
                 continue
@@ -145,7 +239,10 @@ class RecoveryWorkflow:
                 continue
             timeout = (step.at - workflow.now()) if step is not None else None
             with contextlib.suppress(TimeoutError):  # a timer is due
-                await workflow.wait_condition(lambda: bool(self._pending), timeout=timeout)
+                await workflow.wait_condition(
+                    lambda: bool(self._pending or self._unwritten), timeout=timeout
+                )
+        await workflow.wait_condition(workflow.all_handlers_finished)
         return {"resolution": self._resolution, **self.get_status()}
 
     async def _begin(self) -> None:
@@ -170,6 +267,8 @@ class RecoveryWorkflow:
         )
         segment_policy = SegmentPolicy.model_validate(terms["segment_policy"])
         self._day_seconds = float(terms["day_seconds"])
+        self._segment = decision.segment.value
+        self._max_promise_days = segment_policy.max_promise_days
         self._started_at = workflow.now()
 
         customer = snapshot.customer
@@ -282,6 +381,67 @@ class RecoveryWorkflow:
         timeline.append(("case_resolved", summary, {"resolution": "recovered", "cause": cause}))
         await self._write(timeline)
 
+    # ── Actions ──
+
+    def _promise(self, promise_date: date, who: str) -> None:
+        """Suspend collection until the promise date. Writes happen in the main loop."""
+        assert self._started_at is not None
+        now = workflow.now()
+        due = datetime.combine(promise_date, PROMISE_TIME)
+        wait = max((due - now).total_seconds(), 0.0) * self._day_seconds / 86400
+        at = now + timedelta(seconds=wait)
+        # The owner has acted, so no reminders; charges wait for the promise.
+        self._steps = [
+            s
+            for s in self._steps
+            if s.kind not in ("owner_reminder", "owner_escalation", "charge", "promise")
+        ]
+        day = math.ceil((at - self._started_at).total_seconds() / self._day_seconds)
+        self._steps.append(
+            Step(
+                "promise",
+                day,
+                at,
+                f"Resume collection in managed mode if {promise_date.isoformat()} passes unpaid",
+            )
+        )
+        previous = (self._mode, self._suspension_reason)
+        self._mode, self._suspension_reason = "suspended", "promise_to_pay"
+        self._promise_date = promise_date
+        self._unwritten.append(
+            (
+                "mode_changed",
+                f"Collection suspended: {who} logged a promise to pay by "
+                f"{promise_date.isoformat()}. Durable timer set.",
+                {
+                    "from": previous[0],
+                    "to": "suspended",
+                    "previous_suspension_reason": previous[1],
+                    "suspension_reason": "promise_to_pay",
+                    "promise_date": promise_date.isoformat(),
+                    "resume_at": at.isoformat(),
+                },
+            )
+        )
+
+    async def _promise_due(self, step: Step) -> None:
+        promised = self._promise_date.isoformat() if self._promise_date else "the promise date"
+        previous, self._mode = self._mode, "managed"
+        self._suspension_reason = None
+        self._promise_date = None
+        self._schedule_charges(after_day=step.day)
+        await self._write(
+            [
+                (
+                    "mode_changed",
+                    f"Promise to pay by {promised} passed unpaid: "
+                    f"switched from {previous} to managed and charging now",
+                    {"from": previous, "to": "managed", "day": step.day},
+                )
+            ]
+        )
+        await self._charge(step)
+
     # ── Timers ──
 
     async def _run_step(self, step: Step) -> None:
@@ -317,6 +477,8 @@ class RecoveryWorkflow:
             )
         elif step.kind == "charge":
             await self._charge(step)
+        elif step.kind == "promise":
+            await self._promise_due(step)
 
     async def _escalate(self, step: Step) -> None:
         channels = await self._notify(
@@ -381,8 +543,9 @@ class RecoveryWorkflow:
                 self._schedule("charge", day, "Charge the saved payment method")
 
     def _next_due(self) -> Step | None:
-        """The earliest timer that can run now. Access changes wait while suspended."""
-        active = [s for s in self._steps if not (s.kind == "access" and self._mode == "suspended")]
+        """The earliest timer that can run now. Access changes and charges wait while suspended."""
+        held = ("access", "charge") if self._mode == "suspended" else ()
+        active = [s for s in self._steps if s.kind not in held]
         return min(active, key=lambda s: (s.at, s.day), default=None)
 
     def _next_step(self) -> dict[str, Any] | None:

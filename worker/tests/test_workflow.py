@@ -7,17 +7,19 @@ API, Slack and entitlements. Policy days are real days (86400 s); the tests skip
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowHandle
+from temporalio.client import WorkflowHandle, WorkflowUpdateFailedError
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
 from recoup_shared.api_models import CaseStateWrite
 from recoup_shared.workflow_contract import (
+    APPLY_ACTION_UPDATE,
     EVENT_SIGNAL,
     STATUS_QUERY,
     TASK_QUEUE,
@@ -214,6 +216,24 @@ class Run:
     async def signal(self, event: dict[str, Any]) -> None:
         await self.handle.signal(EVENT_SIGNAL, event)
 
+    async def act(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Send `apply_action` the way the Case API does."""
+        payload = {
+            "action_id": f"act_{uuid.uuid4().hex[:16]}",
+            "action": {"reason": "Logged from the test", **action},
+            "actor": {"type": "user", "id": "usr_owner_dana", "display_name": "Dana Ortiz"},
+        }
+        return await self.handle.execute_update(APPLY_ACTION_UPDATE, payload)
+
+    async def rejection(self, action: dict[str, Any]) -> ApplicationError:
+        with pytest.raises(WorkflowUpdateFailedError) as failed:
+            await self.act(action)
+        assert isinstance(failed.value.cause, ApplicationError)
+        return failed.value.cause
+
+    async def today(self) -> date:
+        return (await self.env.get_current_time()).astimezone(UTC).date()
+
     async def status(self) -> dict[str, Any]:
         return await self.handle.query(STATUS_QUERY)
 
@@ -368,5 +388,107 @@ async def test_delegated_access_stages_and_restore_on_payment(env: WorkflowEnvir
         assert fakes.called("set_access")[-1] == (CASE_ID, "full")
         assert run.last["access_stage"] == "full"
         assert [e["type"] for e in run.last["timeline"]] == ["access_changed", "case_resolved"]
+
+    await _run(env, fakes, test)
+
+
+def _promise(promise_date: date) -> dict[str, Any]:
+    return {
+        "type": "log_outcome",
+        "outcome": "promise_to_pay",
+        "promise_date": promise_date.isoformat(),
+    }
+
+
+async def test_promise_suspends_then_resumes_managed_and_charges(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        promised = await run.today() + timedelta(days=5)
+        due = datetime(promised.year, promised.month, promised.day, 15, tzinfo=UTC)
+
+        result = await run.act(_promise(promised))
+        assert result["mode"] == "suspended"
+        assert result["next_step"]["type"] == "resume_collection"
+        assert datetime.fromisoformat(result["next_step"]["at"]) == due
+
+        await run.writes(2)
+        assert run.last["mode"] == "suspended"
+        assert run.last["suspension_reason"] == "promise_to_pay"
+        assert run.last["next_step"]["type"] == "resume_collection"
+        assert datetime.fromisoformat(run.last["next_step"]["at"]) == due
+        assert run.last["timeline"][0]["type"] == "mode_changed"
+        assert "promise to pay by" in run.last["timeline"][0]["summary"]
+
+        # The owner acted: no reminder on day 3, and nothing else before the promise is due.
+        await run.env.sleep(4 * DAY)
+        await _settle()
+        assert len(fakes.called("notify_owner")) == 1
+        assert len(fakes.writes) == 2
+
+        await run.env.sleep(2 * DAY)
+        await run.writes(4)
+        mode_change, charge = fakes.writes[-2], fakes.writes[-1]
+        assert mode_change["mode"] == "managed"
+        assert mode_change["suspension_reason"] is None
+        assert "passed unpaid" in mode_change["timeline"][0]["summary"]
+        assert fakes.called("charge") == [("in_hero", 1_200_000, "usd")]
+        assert charge["timeline"][0]["type"] == "notice_sent"
+        assert charge["attempt_count"] == 2
+        assert charge["next_step"]["type"] == "charge_attempt"  # the retry schedule resumes
+
+    await _run(env, fakes, test)
+
+
+async def test_payment_during_promise_resolves_without_charging(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE, owner_silence_days=3)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        await run.act(_promise(await run.today() + timedelta(days=5)))
+        await run.writes(2)
+
+        await run.env.sleep(2 * DAY)
+        await run.signal(_event("payment_succeeded"))
+        result = await run.handle.result()
+        assert result["resolution"] == "recovered"
+        assert run.last["state"] == "resolved"
+        assert fakes.called("charge") == []
+
+    await _run(env, fakes, test)
+
+
+async def test_validator_rejects_bad_promises_and_unbuilt_actions(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE)  # max_promise_days = 14
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        today = await run.today()
+
+        beyond = await run.rejection(_promise(today + timedelta(days=20)))
+        assert beyond.type == "promise_date_beyond_limit"
+        assert beyond.message == "The promise date is past the policy limit."
+        assert beyond.details[0]["errors"] == [
+            {
+                "field": "promise_date",
+                "code": "max_days_exceeded",
+                "message": "Policy 2026-11-28.1 allows at most 14 days for the "
+                "enterprise segment (this is 20).",
+            }
+        ]
+
+        past = await run.rejection(_promise(today - timedelta(days=1)))
+        assert past.type == "promise_date_in_past"
+
+        pause = await run.rejection({"type": "pause", "pause_days": 3})
+        assert pause.type == "action_not_supported"
+        card = await run.rejection({"type": "log_outcome", "outcome": "card_updated"})
+        assert card.type == "action_not_supported"
+
+        # The limit itself is fine, and nothing rejected reached the case.
+        assert len(fakes.writes) == 1
+        await run.act(_promise(today + timedelta(days=14)))
+        await run.writes(2)
 
     await _run(env, fakes, test)
