@@ -137,3 +137,26 @@ def test_print_curl_does_not_send(
     assert webhooks.main(["payment-failed", "--print-curl"]) == 0
     out = capsys.readouterr().out
     assert "curl -sS -X POST" in out and "Stripe-Signature: t=" in out
+
+
+# ───────────────────────── Direct API ingest ─────────────────────────
+
+
+def test_ingest_records_pass_the_case_api_checks() -> None:
+    from datetime import UTC, datetime
+
+    from recoup_cases.routes.ingest import fact_value
+    from recoup_shared.api_models import IngestFact
+
+    now = datetime.now(UTC)
+    usage = webhooks.usage_fact(webhooks.HERO_CUSTOMER_ID, 48, now)
+    ticket = webhooks.ticket_fact(webhooks.HERO_CUSTOMER_ID, now)
+    for record in (usage, ticket):
+        fact = IngestFact.model_validate(record)
+        assert set(fact_value(fact.fact_type.value, record["value"])) == set(record["value"])
+        assert record["match"]["external_id"] == webhooks.HERO_CUSTOMER_ID
+    # A fresh source_ref every run, so every run adds a fact (and changes the snapshot).
+    again = webhooks.usage_fact(webhooks.HERO_CUSTOMER_ID, 48, now)
+    assert again["source_ref"] != usage["source_ref"]
+    # Support facts carry category, date and link only.
+    assert set(ticket["value"]) == {"open_billing_ticket", "category", "ticket_url", "opened_at"}

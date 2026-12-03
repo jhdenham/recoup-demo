@@ -39,6 +39,7 @@ from recoup_shared.workflow_contract import RecoveryStart, workflow_id
 from .. import idempotency
 from ..audit import record_audit
 from ..auth import CurrentUser, authorize
+from ..case_flags import refresh_case_flags
 from ..db import TENANT_ID, SessionDep
 from ..holdout import is_holdout
 from ..ids import new_id
@@ -190,6 +191,8 @@ def ingest_provider_event(
         )
         session.add(case)
         session.flush()
+        # The customer's derived flags under the pinned policy (repeat_late_payer, ...).
+        refresh_case_flags(session, case, customer, record=False)
         if match.unmatched is not None:
             match.unmatched.case_id = case.id
             unmatched_id = match.unmatched.id

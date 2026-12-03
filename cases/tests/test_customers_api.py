@@ -114,7 +114,7 @@ def test_customer_detail(api: Api) -> None:
     }
     # One fact per type, the newest one.
     types = [f.fact_type.value for f in detail.latest_facts]
-    assert sorted(types) == ["payment", "support"]
+    assert sorted(types) == ["account", "payment", "support", "usage_daily"]
     payment = next(f for f in detail.latest_facts if f.fact_type.value == "payment")
     assert payment.value["days_late"] == 6  # the most recent late payment
     assert all(f.as_of <= datetime.now(UTC) for f in detail.latest_facts)

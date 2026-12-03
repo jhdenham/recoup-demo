@@ -16,6 +16,13 @@ class Settings(BaseSettings):
     temporal_update_timeout_seconds: float = 10.0
     # Share of customers (0-100) whose cases are holdouts: no automated recovery, for comparison.
     holdout_percent: float = 0.0
+    # Days before the newest fact of each type is stale in the customer snapshot; 0 means
+    # never stale (payments are events, not readings, so they don't go stale by default).
+    stale_after_days_usage_daily: int = 3
+    stale_after_days_account: int = 45
+    stale_after_days_support: int = 7
+    stale_after_days_payment: int = 0
+
     case_api_base_url: str = "http://localhost:8000"
     # The worker's bearer token for the Case API (prototype auth: `dev-<persona>`).
     worker_api_token: str = "dev-worker"
@@ -29,3 +36,13 @@ class Settings(BaseSettings):
     stripe_webhook_secret: str = ""
     # Path to the Case API contract; blank means openapi.yaml at the repository root.
     openapi_path: str = ""
+
+    def stale_after_days(self) -> dict[str, int]:
+        """Staleness limits in days by fact type, for the types that have one."""
+        limits = {
+            "usage_daily": self.stale_after_days_usage_daily,
+            "account": self.stale_after_days_account,
+            "support": self.stale_after_days_support,
+            "payment": self.stale_after_days_payment,
+        }
+        return {fact_type: days for fact_type, days in limits.items() if days > 0}

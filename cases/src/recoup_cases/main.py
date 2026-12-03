@@ -8,7 +8,7 @@ from recoup_shared.settings import Settings
 from .auth import authorize
 from .db import create_schema
 from .problems import install_problem_handling
-from .routes import actions, audit, cases, customers, events, internal, me, policies
+from .routes import actions, audit, cases, customers, events, ingest, internal, me, policies
 from .stubs import load_spec, register_stub_routes
 from .temporal import connect_temporal
 
@@ -31,7 +31,7 @@ def healthz() -> dict[str, str]:
     return {"status": "ok", "service": "cases"}
 
 
-for module in (me, cases, customers, actions, policies, events, internal, audit):
+for module in (me, cases, customers, actions, policies, events, ingest, internal, audit):
     app.include_router(module.router)
 
 # Real routes above. Everything in openapi.yaml without one gets a stub (or a 501 if planned),

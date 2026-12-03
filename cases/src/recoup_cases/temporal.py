@@ -27,10 +27,12 @@ from recoup_shared.workflow_contract import (
     APPLY_ACTION_UPDATE,
     DEFAULT_REJECTION_CODE,
     EVENT_SIGNAL,
+    FACTS_CHANGED_SIGNAL,
     STATUS_QUERY,
     TASK_QUEUE,
     WORKFLOW_TYPE,
     ApplyActionInput,
+    FactsChanged,
     RecoveryStart,
 )
 
@@ -102,6 +104,32 @@ async def signal_with_start(
         )
     except WorkflowAlreadyStartedError:
         return False
+    except Exception as exc:
+        raise TemporalUnavailable(f"{type(exc).__name__}: {exc}") from exc
+    return True
+
+
+async def signal_facts_changed(
+    client: Client | None, workflow_id: str, payload: FactsChanged
+) -> bool:
+    """Tell a running case workflow its customer's facts changed.
+
+    Returns False if the workflow isn't running (nothing to tell). Raises
+    `TemporalUnavailable` if Temporal can't be reached.
+    """
+    client = _require(client)
+    timeout = Settings().temporal_timeout_seconds
+    handle = client.get_workflow_handle(workflow_id)
+    try:
+        await handle.signal(
+            FACTS_CHANGED_SIGNAL,
+            payload.model_dump(mode="json"),
+            rpc_timeout=timedelta(seconds=timeout),
+        )
+    except RPCError as exc:
+        if exc.status == RPCStatusCode.NOT_FOUND:
+            return False
+        raise TemporalUnavailable(f"{exc.status.name}: {exc.message}") from exc
     except Exception as exc:
         raise TemporalUnavailable(f"{type(exc).__name__}: {exc}") from exc
     return True

@@ -41,9 +41,11 @@ def get_customer_snapshot(
     user: CurrentUser,
     session: SessionDep,
     as_of: datetime | None = None,
+    policy_version: str | None = None,
 ) -> api_models.CustomerSnapshot:
+    """`policy_version` is the case's pinned version, whose thresholds derive the flags."""
     customer = get_customer_or_404(session, user, customer_id)
-    return build_snapshot(session, customer, as_of)
+    return build_snapshot(session, customer, as_of, policy_version)
 
 
 @router.put("/v1/internal/cases/{case_id}/state")

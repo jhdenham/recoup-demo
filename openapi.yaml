@@ -1473,13 +1473,14 @@ paths:
     get:
       operationId: getCustomerSnapshot
       summary: Customer context for the workflow
-      description: Segment, owner, value and the latest fact of each type as of now (or `as_of`), with a hash the recommendation can record.
+      description: Segment, owner, value and the latest fact of each type as of now (or `as_of`), the flags derived from them and each type's staleness, with a hash the recommendation can record.
       tags: [Internal]
       x-status: built
       x-badges: [{ name: Built, color: green }]
       security: [{ oauth2: [internal:state] }]
       parameters:
         - { name: as_of, in: query, schema: { type: string, format: date-time } }
+        - { name: policy_version, in: query, description: 'The policy version whose thresholds derive the flags (the case''s pinned version). Defaults to the live version.', schema: { type: string } }
       responses:
         '200':
           description: The snapshot.
@@ -1850,7 +1851,8 @@ components:
         attempt_count: { type: integer, minimum: 0 }
         flags:
           type: array
-          items: { type: string, enum: [open_billing_ticket, provisional_customer, hard_decline, high_value] }
+          description: Flags derived from the customer's facts under the case's pinned policy (see `DerivedFlag`), plus `hard_decline` from the opening event.
+          items: { type: string, enum: [open_billing_ticket, provisional_customer, hard_decline, high_value, repeat_late_payer, usage_declining] }
         policy_version: { type: string }
         holdout: { type: boolean }
         workflow_id: { type: string, examples: [recovery-stripe-in_1QXyZ2LkdIwHu7ix] }
@@ -1909,7 +1911,7 @@ components:
         at: { type: string, format: date-time }
         type:
           type: string
-          enum: [case_opened, payment_failed, payment_succeeded, payment_method_updated, invoice_overdue, dispute_opened, dispute_closed, support_ticket_flagged, mode_changed, access_changed, notice_sent, owner_alerted, action_recorded, recommendation_added, customer_linked, case_resolved]
+          enum: [case_opened, payment_failed, payment_succeeded, payment_method_updated, invoice_overdue, dispute_opened, dispute_closed, support_ticket_flagged, mode_changed, access_changed, notice_sent, owner_alerted, action_recorded, recommendation_added, customer_linked, facts_changed, case_resolved]
         summary: { type: string, examples: ['Collection suspended: promise to pay by Dec 9'] }
         actor: { $ref: '#/components/schemas/Actor' }
         data: { type: object, additionalProperties: true }
@@ -2165,6 +2167,8 @@ components:
           oneOf:
             - $ref: '#/components/schemas/PaymentFactValue'
             - $ref: '#/components/schemas/SupportFactValue'
+            - $ref: '#/components/schemas/UsageDailyFactValue'
+            - $ref: '#/components/schemas/AccountFactValue'
             - type: object
               additionalProperties: true
         source: { $ref: '#/components/schemas/Source' }
@@ -2181,13 +2185,58 @@ components:
         days_late: { type: integer, minimum: 0 }
     SupportFactValue:
       type: object
-      description: Ticket text is never stored, only the category, date and link.
+      description: Ticket text is never stored, only the category, date and link. Other fields are rejected.
       required: [open_billing_ticket]
+      additionalProperties: false
       properties:
-        open_billing_ticket: { type: boolean }
+        open_billing_ticket: { type: boolean, description: '`true` while a billing ticket is open.' }
         category: { type: string, enum: [billing_complaint, cancellation, refund_request, other] }
         ticket_url: { type: string, format: uri }
         opened_at: { type: string, format: date-time }
+    UsageDailyFactValue:
+      type: object
+      description: One day of product usage.
+      required: [active_users]
+      properties:
+        active_users: { type: integer, minimum: 0 }
+        last_login_at: { type: [string, 'null'], format: date-time }
+    AccountFactValue:
+      type: object
+      description: The commercial account, from the CRM.
+      required: [plan, contract_value, currency]
+      properties:
+        plan: { type: string, examples: [enterprise-annual] }
+        contract_value: { type: integer, minimum: 0, description: Annual contract value in minor units. }
+        currency: { $ref: '#/components/schemas/Currency' }
+        renewal_date: { type: string, format: date }
+    DerivedFlagName:
+      type: string
+      enum: [repeat_late_payer, usage_declining, open_billing_ticket, high_value, provisional_customer]
+    DerivedFlag:
+      type: object
+      description: A flag derived from the customer's facts in the snapshot, with the reason and the facts it came from.
+      required: [name, reason, derived_from, rules_version]
+      properties:
+        name: { $ref: '#/components/schemas/DerivedFlagName' }
+        reason: { type: string, examples: ['3 failed or late payments in the last 365 days (policy: 2 or more)'] }
+        derived_from:
+          type: array
+          items:
+            type: object
+            required: [fact_id, fact_type, as_of]
+            properties:
+              fact_id: { type: string }
+              fact_type: { $ref: '#/components/schemas/FactType' }
+              as_of: { type: string, format: date-time }
+        rules_version: { type: string, description: The policy version whose thresholds were used. }
+    FactStaleness:
+      type: object
+      required: [stale, limit_days]
+      properties:
+        stale: { type: boolean, description: '`true` if the newest fact of this type is older than `limit_days`, or there is none.' }
+        as_of: { type: [string, 'null'], format: date-time }
+        age_days: { type: [number, 'null'], minimum: 0 }
+        limit_days: { type: integer, minimum: 1 }
 
     # ── Ingest ──
     IngestCustomer:
@@ -2361,7 +2410,11 @@ components:
         owner_silence_days: { type: integer, minimum: 1 }
         max_promise_days: { type: integer, minimum: 0 }
         pause_on_open_billing_ticket: { type: boolean, default: true }
-        high_value_threshold: { type: integer, minimum: 0, description: Minor units. }
+        high_value_threshold: { type: integer, minimum: 0, description: 'Minor units. Amounts and contract values at or above it are `high_value`.' }
+        late_payment_count: { type: integer, minimum: 1, default: 2, description: 'Failed or late payments within `late_payment_window_days` that make a customer a `repeat_late_payer`.' }
+        late_payment_window_days: { type: integer, minimum: 1, default: 365 }
+        usage_decline_pct: { type: integer, minimum: 1, maximum: 100, default: 30, description: 'Drop in average daily active users, last window against the one before, that sets `usage_declining`.' }
+        usage_window_days: { type: integer, minimum: 1, default: 30 }
     Policy:
       allOf:
         - $ref: '#/components/schemas/PolicySummary'
@@ -2585,7 +2638,10 @@ components:
       properties:
         customer: { $ref: '#/components/schemas/Customer' }
         as_of: { type: string, format: date-time }
-        snapshot_hash: { type: string }
+        snapshot_hash:
+          type: string
+          description: Hash of the customer, the facts, the derived flags, the staleness and the policy version, so a recommendation can cite exactly what it saw.
+        policy_version: { type: string, description: The policy version whose thresholds derived the flags. }
         facts:
           type: array
           description: The newest fact of each type at `as_of`.
@@ -2597,8 +2653,16 @@ components:
           properties:
             id: { type: string, examples: [usr_owner_dana] }
             display_name: { type: string, examples: [Dana Ortiz] }
+        flags:
+          type: array
+          items: { $ref: '#/components/schemas/DerivedFlag' }
+        staleness:
+          type: object
+          description: Per fact type with a staleness limit (set in days in the Case API's settings).
+          propertyNames: { $ref: '#/components/schemas/FactType' }
+          additionalProperties: { $ref: '#/components/schemas/FactStaleness' }
         open_billing_ticket: { type: boolean }
-        late_payments_12m: { type: integer, minimum: 0 }
+        late_payments_12m: { type: integer, minimum: 0, description: Failed or late payments in the last 12 months. }
         stale:
           type: boolean
           description: '`true` if any fact the AI needs is older than its freshness window; the workflow then uses rules only.'

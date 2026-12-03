@@ -49,7 +49,12 @@ Owner actions:
   name. The workflow writes the new `owner_id`, alerts the new owner, and points a pending
   silence timer at them (restarted from now).
 
-Not here yet: `write_off`, and the `facts_changed` signal and assessment.
+Customer facts: the Case API sends `facts_changed` after an ingest adds facts for the
+customer (it has already refreshed the case's `flags`). The workflow reads the snapshot
+again under its pinned policy and notes the new flags and snapshot hash on the timeline.
+Recovery doesn't change course on it yet: that is the assessment's job.
+
+Not here yet: `write_off`, and the assessment.
 """
 
 import asyncio
@@ -83,9 +88,11 @@ with workflow.unsafe.imports_passed_through():
     from recoup_shared.workflow_contract import (
         APPLY_ACTION_UPDATE,
         EVENT_SIGNAL,
+        FACTS_CHANGED_SIGNAL,
         STATUS_QUERY,
         WORKFLOW_TYPE,
         ApplyActionInput,
+        FactsChanged,
         RecoveryStart,
     )
 
@@ -169,6 +176,8 @@ class RecoveryWorkflow:
         first = self._start.event
         self._seen: set[str] = {first.event_id}
         self._pending: list[DomainEvent] = []
+        self._facts_changed: list[FactsChanged] = []  # ingests not looked at yet
+        self._snapshot_hash: str | None = None
         self._expected_version = self._start.version
         self._state = "pending_start"
         self._mode: str | None = None
@@ -214,6 +223,10 @@ class RecoveryWorkflow:
             return
         self._seen.add(event.event_id)
         self._pending.append(event)
+
+    @workflow.signal(name=FACTS_CHANGED_SIGNAL)
+    def facts_changed(self, payload: dict[str, Any]) -> None:
+        self._facts_changed.append(FactsChanged.model_validate(payload))
 
     @workflow.update(name=APPLY_ACTION_UPDATE)
     async def apply_action(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -361,6 +374,9 @@ class RecoveryWorkflow:
             if self._pending:
                 await self._handle(self._pending.pop(0))
                 continue
+            if self._facts_changed:
+                await self._reread_facts()
+                continue
             step = self._next_due()
             if step is not None and step.at <= workflow.now():
                 self._steps.remove(step)
@@ -369,7 +385,8 @@ class RecoveryWorkflow:
             timeout = (step.at - workflow.now()) if step is not None else None
             with contextlib.suppress(TimeoutError):  # a timer is due
                 await workflow.wait_condition(
-                    lambda: bool(self._pending or self._unwritten), timeout=timeout
+                    lambda: bool(self._pending or self._unwritten or self._facts_changed),
+                    timeout=timeout,
                 )
         await workflow.wait_condition(workflow.all_handlers_finished)
         return {"resolution": self._resolution, **self.get_status()}
@@ -401,6 +418,7 @@ class RecoveryWorkflow:
         self._silence_days = segment_policy.owner_silence_days or DEFAULT_SILENCE_DAYS
         self._started_at = workflow.now()
 
+        self._snapshot_hash = snapshot.snapshot_hash
         customer = snapshot.customer
         self._customer_name = customer.display_name
         self._owner_id = customer.account_owner_id
@@ -479,6 +497,41 @@ class RecoveryWorkflow:
         await self._write(timeline)
 
     # ── Events ──
+
+    async def _reread_facts(self) -> None:
+        """Read the snapshot again after ingests, and note what it now says."""
+        batches, self._facts_changed = self._facts_changed, []
+        snapshot = CustomerSnapshot.model_validate(
+            await self._act(
+                RecoveryActivities.get_snapshot, self._start.customer_id, self._start.policy_version
+            )
+        )
+        if snapshot.snapshot_hash == self._snapshot_hash:
+            return  # nothing the snapshot says has changed
+        self._snapshot_hash = snapshot.snapshot_hash
+        flags = [f.name.value for f in snapshot.flags or []]
+        new_facts = sum(len(b.fact_ids) for b in batches)
+        summary = (
+            f"Customer facts changed ({new_facts} new); flags now "
+            f"{', '.join(flags) if flags else 'none'}"
+        )
+        if snapshot.stale:
+            summary += "; some facts are stale"
+        await self._write(
+            [
+                (
+                    "facts_changed",
+                    summary,
+                    {
+                        "snapshot_hash": snapshot.snapshot_hash,
+                        "flags": flags,
+                        "stale": snapshot.stale,
+                        "batch_ids": [b.batch_id for b in batches],
+                        "policy_version": snapshot.policy_version,
+                    },
+                )
+            ]
+        )
 
     async def _handle(self, event: DomainEvent) -> None:
         if event.type == DomainEventType.payment_succeeded:

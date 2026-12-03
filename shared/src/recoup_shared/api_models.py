@@ -7,7 +7,7 @@ from datetime import date
 from enum import Enum, StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import AnyUrl, AwareDatetime, BaseModel, EmailStr, Field, RootModel
+from pydantic import AnyUrl, AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, RootModel
 
 
 class ProblemError(BaseModel):
@@ -171,6 +171,8 @@ class CaseFlag(StrEnum):
     provisional_customer = "provisional_customer"
     hard_decline = "hard_decline"
     high_value = "high_value"
+    repeat_late_payer = "repeat_late_payer"
+    usage_declining = "usage_declining"
 
 
 class TimelineEntryType(StrEnum):
@@ -189,6 +191,7 @@ class TimelineEntryType(StrEnum):
     action_recorded = "action_recorded"
     recommendation_added = "recommendation_added"
     customer_linked = "customer_linked"
+    facts_changed = "facts_changed"
     case_resolved = "case_resolved"
 
 
@@ -462,13 +465,79 @@ class SupportFactValueCategory(StrEnum):
 
 class SupportFactValue(BaseModel):
     """
-    Ticket text is never stored, only the category, date and link.
+    Ticket text is never stored, only the category, date and link. Other fields are rejected.
     """
 
-    open_billing_ticket: bool
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    open_billing_ticket: Annotated[
+        bool, Field(description="`true` while a billing ticket is open.")
+    ]
     category: SupportFactValueCategory | None = None
     ticket_url: AnyUrl | None = None
     opened_at: AwareDatetime | None = None
+
+
+class UsageDailyFactValue(BaseModel):
+    """
+    One day of product usage.
+    """
+
+    active_users: Annotated[int, Field(ge=0)]
+    last_login_at: AwareDatetime | None = None
+
+
+class AccountFactValue(BaseModel):
+    """
+    The commercial account, from the CRM.
+    """
+
+    plan: Annotated[str, Field(examples=["enterprise-annual"])]
+    contract_value: Annotated[int, Field(description="Annual contract value in minor units.", ge=0)]
+    currency: Currency
+    renewal_date: date | None = None
+
+
+class DerivedFlagName(StrEnum):
+    repeat_late_payer = "repeat_late_payer"
+    usage_declining = "usage_declining"
+    open_billing_ticket = "open_billing_ticket"
+    high_value = "high_value"
+    provisional_customer = "provisional_customer"
+
+
+class DerivedFlagDerivedFromItem(BaseModel):
+    fact_id: str
+    fact_type: FactType
+    as_of: AwareDatetime
+
+
+class DerivedFlag(BaseModel):
+    """
+    A flag derived from the customer's facts in the snapshot, with the reason and the facts it came from.
+    """
+
+    name: DerivedFlagName
+    reason: Annotated[
+        str, Field(examples=["3 failed or late payments in the last 365 days (policy: 2 or more)"])
+    ]
+    derived_from: list[DerivedFlagDerivedFromItem]
+    rules_version: Annotated[
+        str, Field(description="The policy version whose thresholds were used.")
+    ]
+
+
+class FactStaleness(BaseModel):
+    stale: Annotated[
+        bool,
+        Field(
+            description="`true` if the newest fact of this type is older than `limit_days`, or there is none."
+        ),
+    ]
+    as_of: AwareDatetime | None = None
+    age_days: Annotated[float | None, Field(ge=0.0)] = None
+    limit_days: Annotated[int, Field(ge=1)]
 
 
 class IngestCustomerIdentity(BaseModel):
@@ -647,7 +716,30 @@ class SegmentPolicy(BaseModel):
     owner_silence_days: Annotated[int | None, Field(ge=1)] = None
     max_promise_days: Annotated[int, Field(ge=0)]
     pause_on_open_billing_ticket: bool | None = True
-    high_value_threshold: Annotated[int | None, Field(description="Minor units.", ge=0)] = None
+    high_value_threshold: Annotated[
+        int | None,
+        Field(
+            description="Minor units. Amounts and contract values at or above it are `high_value`.",
+            ge=0,
+        ),
+    ] = None
+    late_payment_count: Annotated[
+        int | None,
+        Field(
+            description="Failed or late payments within `late_payment_window_days` that make a customer a `repeat_late_payer`.",
+            ge=1,
+        ),
+    ] = 2
+    late_payment_window_days: Annotated[int | None, Field(ge=1)] = 365
+    usage_decline_pct: Annotated[
+        int | None,
+        Field(
+            description="Drop in average daily active users, last window against the one before, that sets `usage_declining`.",
+            ge=1,
+            le=100,
+        ),
+    ] = 30
+    usage_window_days: Annotated[int | None, Field(ge=1)] = 30
 
 
 class Policy(PolicySummary):
@@ -874,9 +966,21 @@ class Health(BaseModel):
     version: str | None = None
 
 
-class Value(RootModel[PaymentFactValue | SupportFactValue | dict[str, Any]]):
+class Value(
+    RootModel[
+        PaymentFactValue
+        | SupportFactValue
+        | UsageDailyFactValue
+        | AccountFactValue
+        | dict[str, Any]
+    ]
+):
     root: Annotated[
-        PaymentFactValue | SupportFactValue | dict[str, Any],
+        PaymentFactValue
+        | SupportFactValue
+        | UsageDailyFactValue
+        | AccountFactValue
+        | dict[str, Any],
         Field(description="Shape depends on `fact_type` and `schema_version`."),
     ]
 
@@ -936,6 +1040,7 @@ class Type(StrEnum):
     action_recorded = "action_recorded"
     recommendation_added = "recommendation_added"
     customer_linked = "customer_linked"
+    facts_changed = "facts_changed"
     case_resolved = "case_resolved"
 
 
@@ -962,7 +1067,12 @@ class Case(BaseModel):
     owner_id: str | None = None
     next_step: NextStep | None = None
     attempt_count: Annotated[int | None, Field(ge=0)] = None
-    flags: list[CaseFlag] | None = None
+    flags: Annotated[
+        list[CaseFlag] | None,
+        Field(
+            description="Flags derived from the customer's facts under the case's pinned policy (see `DerivedFlag`), plus `hard_decline` from the opening event."
+        ),
+    ] = None
     policy_version: str
     holdout: bool
     workflow_id: Annotated[str, Field(examples=["recovery-stripe-in_1QXyZ2LkdIwHu7ix"])]
@@ -1030,7 +1140,11 @@ class Fact(BaseModel):
     schema_version: Annotated[int, Field(ge=1)]
     as_of: AwareDatetime
     value: Annotated[
-        PaymentFactValue | SupportFactValue | dict[str, Any],
+        PaymentFactValue
+        | SupportFactValue
+        | UsageDailyFactValue
+        | AccountFactValue
+        | dict[str, Any],
         Field(description="Shape depends on `fact_type` and `schema_version`."),
     ]
     source: Source
@@ -1119,7 +1233,15 @@ class CaseStateWrite(BaseModel):
 class CustomerSnapshot(BaseModel):
     customer: Customer
     as_of: AwareDatetime
-    snapshot_hash: str
+    snapshot_hash: Annotated[
+        str,
+        Field(
+            description="Hash of the customer, the facts, the derived flags, the staleness and the policy version, so a recommendation can cite exactly what it saw."
+        ),
+    ]
+    policy_version: Annotated[
+        str | None, Field(description="The policy version whose thresholds derived the flags.")
+    ] = None
     facts: Annotated[list[Fact], Field(description="The newest fact of each type at `as_of`.")]
     account_owner: Annotated[
         CustomerSnapshotAccountOwner | None,
@@ -1127,8 +1249,17 @@ class CustomerSnapshot(BaseModel):
             description="The customer's account owner, so the workflow can name them on the timeline."
         ),
     ] = None
+    flags: list[DerivedFlag] | None = None
+    staleness: Annotated[
+        dict[FactType, FactStaleness] | None,
+        Field(
+            description="Per fact type with a staleness limit (set in days in the Case API's settings)."
+        ),
+    ] = None
     open_billing_ticket: bool | None = None
-    late_payments_12m: Annotated[int | None, Field(ge=0)] = None
+    late_payments_12m: Annotated[
+        int | None, Field(description="Failed or late payments in the last 12 months.", ge=0)
+    ] = None
     stale: Annotated[
         bool,
         Field(

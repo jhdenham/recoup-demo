@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { api, asProblem } from "@/lib/api/client";
+import { ownerName } from "@/lib/owners";
 import { requestTime } from "@/lib/time";
 import { dateTime, humanize, money, relative } from "@/lib/format";
 import { AccessBadge, Flags, KindBadge, ModeBadge, SegmentLabel, StateBadge } from "@/components/case-badges";
@@ -38,7 +39,11 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
       <div className="mb-5 flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight">{c.customer.display_name}</h1>
+            <h1 className="text-xl font-semibold tracking-tight">
+              <Link href={`/customers/${c.customer.id}`} className="hover:underline" title="Customer details and facts">
+                {c.customer.display_name}
+              </Link>
+            </h1>
             <KindBadge kind={c.kind} />
             <StateBadge state={c.state} resolution={c.resolution} />
           </div>
@@ -210,14 +215,12 @@ function BackLink() {
   );
 }
 
-const OWNERS: Record<string, string> = { usr_owner_dana: "Dana Ortiz", usr_owner_marco: "Marco Bianchi" };
-const ownerName = (id: string) => OWNERS[id] ?? id;
-
 function dotColor(type: string) {
   if (type.startsWith("payment_failed") || type.startsWith("dispute") || type === "invoice_overdue")
     return "bg-rose-500";
   if (type === "payment_succeeded" || type === "case_resolved") return "bg-emerald-500";
   if (type === "action_recorded" || type === "customer_linked") return "bg-blue-500";
+  if (type === "facts_changed") return "bg-violet-500";
   if (type === "mode_changed" || type === "access_changed") return "bg-amber-500";
   return "bg-slate-400";
 }

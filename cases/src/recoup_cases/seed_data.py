@@ -85,6 +85,15 @@ PERSONAS: dict[str, dict[str, Any]] = {
         "scopes": ["internal:state", "policies:read"],
         "owner_scoped": False,
     },
+    # A Direct API client (CRM sync, product analytics) loading customers, identities and
+    # facts; demo/webhooks.py's ingest steps call as it.
+    "ingest": {
+        "id": "svc_direct_api",
+        "display_name": "Direct API client",
+        "role": "service",
+        "scopes": ["ingest:read", "ingest:write"],
+        "owner_scoped": False,
+    },
 }
 
 # Account owners without a dev token of their own (the mock's `ownerNames`).
@@ -100,6 +109,15 @@ OTHER_USERS: list[dict[str, Any]] = [
 
 # ── Policies ──
 LIVE_POLICY_VERSION = "2026-11-28.1"
+
+# Thresholds for the snapshot's derived flags, the same in every segment of the live policy:
+# 2+ failed or late payments in 12 months, active users down 30%+ month over month.
+FLAG_THRESHOLDS: dict[str, int] = {
+    "late_payment_count": 2,
+    "late_payment_window_days": 365,
+    "usage_decline_pct": 30,
+    "usage_window_days": 30,
+}
 
 
 def live_policy(now: datetime) -> dict[str, Any]:
@@ -126,6 +144,7 @@ def live_policy(now: datetime) -> dict[str, Any]:
                 "max_promise_days": 0,
                 "pause_on_open_billing_ticket": True,
                 "high_value_threshold": 0,
+                **FLAG_THRESHOLDS,
             },
             "managed": {
                 "start_mode": "delegated",
@@ -140,6 +159,7 @@ def live_policy(now: datetime) -> dict[str, Any]:
                 "max_promise_days": 10,
                 "pause_on_open_billing_ticket": True,
                 "high_value_threshold": 300000,
+                **FLAG_THRESHOLDS,
             },
             "enterprise": {
                 "start_mode": "suspended",
@@ -151,6 +171,7 @@ def live_policy(now: datetime) -> dict[str, Any]:
                 "max_promise_days": 14,
                 "pause_on_open_billing_ticket": True,
                 "high_value_threshold": 500000,
+                **FLAG_THRESHOLDS,
             },
         },
     }
@@ -172,10 +193,16 @@ class CustomerSeed:
     status: str = "active"
     late_payments: int = 0
     open_ticket: str | None = None
+    # Daily active users from 60 days ago to yesterday (start, end), and how many days ago
+    # the newest usage fact is (more than STALE_AFTER_DAYS_USAGE_DAILY makes it stale).
+    usage: tuple[int, int] | None = None
+    usage_latest_days_ago: int = 1
+    # The CRM account: (plan, annual contract value in cents).
+    account: tuple[str, int] | None = None
 
 
-# Northwind is the demo's hero customer: enterprise, a repeat late payer, and the Stripe
-# customer ID the Bruno webhook payloads use.
+# Northwind is the demo's hero customer: enterprise, a repeat late payer whose usage is
+# falling, and the Stripe customer ID the demo webhooks use.
 HERO_CUSTOMER_KEY = "northwind"
 HERO_STRIPE_CUSTOMER_ID = "cus_Qx81NwAnLy7ix"
 
@@ -188,6 +215,8 @@ CUSTOMERS: list[CustomerSeed] = [
         HERO_STRIPE_CUSTOMER_ID,
         crm="001Nw00000A1",
         late_payments=3,
+        usage=(150, 50),
+        account=("enterprise-annual", 14_400_000),
     ),
     CustomerSeed(
         "brightline",
@@ -197,6 +226,8 @@ CUSTOMERS: list[CustomerSeed] = [
         "cus_Qx81BrHl22kd",
         crm="001Bh00000B2",
         late_payments=1,
+        usage=(42, 44),
+        account=("managed-annual", 4_800_000),
     ),
     CustomerSeed(
         "quillon",
@@ -215,6 +246,7 @@ CUSTOMERS: list[CustomerSeed] = [
         "cus_Qx81HaLg55zz",
         crm="001Hl00000D4",
         open_ticket="https://support.example.com/tickets/48190",
+        account=("managed-annual", 3_600_000),
     ),
     CustomerSeed(
         "orbital",
@@ -223,6 +255,9 @@ CUSTOMERS: list[CustomerSeed] = [
         "usr_owner_marco",
         "cus_Qx81OrFr08qq",
         crm="001Of00000E5",
+        usage=(80, 78),
+        usage_latest_days_ago=6,  # the product feed stopped: stale
+        account=("enterprise-annual", 9_600_000),
     ),
     CustomerSeed("fernway", "Fernway Studio", "self_serve", None, "cus_Qx81FeSt31mm"),
     CustomerSeed(
@@ -278,8 +313,38 @@ def identities_for(c: CustomerSeed) -> list[dict[str, Any]]:
     return rows
 
 
+def _usage_facts(c: CustomerSeed, now: datetime) -> list[dict[str, Any]]:
+    """Daily active users moving linearly from `usage[0]` (60 days ago) to `usage[1]`, with
+    a dip every weekend."""
+    if c.usage is None:
+        return []
+    start, end = c.usage
+    rows = []
+    for days_ago in range(60, c.usage_latest_days_ago - 1, -1):
+        progress = (60 - days_ago) / 59
+        users = start + (end - start) * progress
+        if days_ago % 7 in (2, 3):  # a quieter "weekend"
+            users *= 0.6
+        as_of = (now - timedelta(days=days_ago)).replace(hour=23, minute=0, second=0, microsecond=0)
+        rows.append(
+            {
+                "fact_type": "usage_daily",
+                "schema_version": 1,
+                "as_of": as_of,
+                "value": {
+                    "active_users": round(users),
+                    "last_login_at": (as_of - timedelta(hours=1, minutes=12)).isoformat(),
+                },
+                "source": "product",
+                "source_ref": f"usage_seed_{c.key}_{days_ago}",
+            }
+        )
+    return rows
+
+
 def facts_for(c: CustomerSeed, now: datetime) -> list[dict[str, Any]]:
-    """Fact rows (without IDs) for a seeded customer: late payments and a support fact."""
+    """Fact rows (without IDs) for a seeded customer: late payments, a support fact, and for
+    some daily usage and the CRM account."""
     rows: list[dict[str, Any]] = [
         {
             "fact_type": "payment",
@@ -315,6 +380,24 @@ def facts_for(c: CustomerSeed, now: datetime) -> list[dict[str, Any]]:
             "source_ref": f"sup_seed_{c.key}",
         }
     )
+    rows.extend(_usage_facts(c, now))
+    if c.account:
+        plan, contract_value = c.account
+        rows.append(
+            {
+                "fact_type": "account",
+                "schema_version": 1,
+                "as_of": now - timedelta(days=10),
+                "value": {
+                    "plan": plan,
+                    "contract_value": contract_value,
+                    "currency": "usd",
+                    "renewal_date": (now + timedelta(days=120)).date().isoformat(),
+                },
+                "source": "crm",
+                "source_ref": f"acct_seed_{c.key}",
+            }
+        )
     return rows
 
 

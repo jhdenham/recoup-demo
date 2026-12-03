@@ -13,6 +13,7 @@ from .models import (
     Customer,
     CustomerFact,
     CustomerIdentity,
+    IngestBatch,
     PolicyVersion,
 )
 
@@ -127,6 +128,28 @@ def fact_model(row: CustomerFact) -> api_models.Fact:
             "source": row.source,
             "source_ref": row.source_ref,
             "batch_id": row.batch_id,
+        }
+    )
+
+
+def batch_model(row: IngestBatch) -> api_models.Batch:
+    return api_models.Batch.model_validate(
+        {
+            "id": row.id,
+            "kind": row.kind,
+            "status": row.status,
+            "dry_run": row.dry_run,
+            "filename": row.filename,
+            "rows_in": row.rows_in,
+            "rows_matched": row.rows_matched,
+            "rows_unmatched": row.rows_unmatched,
+            "rows_errored": row.rows_errored,
+            "match_rate": row.match_rate,
+            "errors": (row.errors or [])[:100],
+            "workflow_id": row.workflow_id,
+            "created_by": row.created_by,
+            "created_at": row.created_at,
+            "committed_at": row.committed_at,
         }
     )
 

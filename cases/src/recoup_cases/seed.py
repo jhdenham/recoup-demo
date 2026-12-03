@@ -16,6 +16,7 @@ from recoup_shared import api_models
 
 from . import seed_data as data
 from .audit import record_audit
+from .case_flags import refresh_case_flags
 from .db import TENANT_ID, create_schema, get_engine, session_factory
 from .ids import new_id
 from .models import (
@@ -30,6 +31,13 @@ from .models import (
     User,
 )
 from .problems import new_request_id
+
+FACT_VALUE_MODELS = {
+    "payment": api_models.PaymentFactValue,
+    "support": api_models.SupportFactValue,
+    "usage_daily": api_models.UsageDailyFactValue,
+    "account": api_models.AccountFactValue,
+}
 
 
 def _seed_users(session: Session) -> None:
@@ -123,12 +131,7 @@ def _seed_customers(session: Session, now: datetime) -> dict[str, Customer]:
             )
             if exists:
                 continue
-            model = (
-                api_models.PaymentFactValue
-                if fact["fact_type"] == "payment"
-                else api_models.SupportFactValue
-            )
-            model.model_validate(fact["value"])
+            FACT_VALUE_MODELS[fact["fact_type"]].model_validate(fact["value"])
             session.add(
                 CustomerFact(
                     id=new_id("fct", fact["as_of"]),
@@ -198,8 +201,13 @@ def _seed_cases(session: Session, customers: dict[str, Customer], now: datetime)
                 },
             }
         )
-        session.add(Case(tenant_id=TENANT_ID, customer_id=customer.id, **row))
+        case = Case(tenant_id=TENANT_ID, customer_id=customer.id, **row)
+        session.add(case)
         session.flush()
+        if s.state != "resolved":
+            # Derived flags from the seeded facts, as a real case gets them; the seed's own
+            # list keeps only what an event tells (hard_decline).
+            refresh_case_flags(session, case, customer, record=False)
         for entry in data.timeline_for(s, opened, customer.account_owner_id, customer.segment):
             entry = {"id": new_id("tle", entry["at"]), "case_id": row["id"], **entry}
             api_models.TimelineEntry.model_validate(entry)

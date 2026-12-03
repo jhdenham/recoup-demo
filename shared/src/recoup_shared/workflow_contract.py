@@ -20,6 +20,10 @@ TASK_QUEUE = "recovery"
 # and as the signal of the signal-with-start, and because intake retries are allowed.
 EVENT_SIGNAL = "event"
 
+# Signal: new facts about the case's customer were ingested (`FactsChanged`). The workflow
+# reads the snapshot again. Sent after the ingest commits, so the facts are there to read.
+FACTS_CHANGED_SIGNAL = "facts_changed"
+
 # Update: a person's action on the case (`ApplyActionInput`), with a validator. Returns an
 # `ActionResult`-shaped object: the workflow's mode, access stage and next step afterwards.
 APPLY_ACTION_UPDATE = "apply_action"
@@ -62,3 +66,12 @@ class ApplyActionInput(BaseModel):
     action: ActionRequest
     actor: Actor
     owner_name: str | None = None
+
+
+class FactsChanged(BaseModel):
+    """The `facts_changed` signal's argument: an ingest batch added facts for the case's
+    customer. The workflow reads the snapshot again (under its pinned policy) to see them."""
+
+    customer_id: str
+    batch_id: str
+    fact_ids: list[str] = []

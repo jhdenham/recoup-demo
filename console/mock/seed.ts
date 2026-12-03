@@ -97,6 +97,13 @@ export const ownerNames: Record<string, string> = {
 // ── Policies ──
 export const liveVersion = "2026-11-28.1";
 export function seedPolicies(now: number): S["Policy"][] {
+  // Thresholds for the snapshot's derived flags (the same in every segment).
+  const flagThresholds = {
+    late_payment_count: 2,
+    late_payment_window_days: 365,
+    usage_decline_pct: 30,
+    usage_window_days: 30,
+  };
   const live: S["Policy"] = {
     version: liveVersion,
     status: "live",
@@ -119,6 +126,7 @@ export function seedPolicies(now: number): S["Policy"][] {
         max_promise_days: 0,
         pause_on_open_billing_ticket: true,
         high_value_threshold: 0,
+        ...flagThresholds,
       },
       managed: {
         start_mode: "delegated",
@@ -133,6 +141,7 @@ export function seedPolicies(now: number): S["Policy"][] {
         max_promise_days: 10,
         pause_on_open_billing_ticket: true,
         high_value_threshold: 300000,
+        ...flagThresholds,
       },
       enterprise: {
         start_mode: "suspended",
@@ -144,6 +153,7 @@ export function seedPolicies(now: number): S["Policy"][] {
         max_promise_days: 14,
         pause_on_open_billing_ticket: true,
         high_value_threshold: 500000,
+        ...flagThresholds,
       },
     },
   };

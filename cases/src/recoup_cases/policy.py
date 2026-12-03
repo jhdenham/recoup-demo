@@ -11,9 +11,9 @@ from sqlalchemy.orm import Session
 from recoup_shared import api_models
 
 from .db import TENANT_ID
+from .facts import latest_fact
 from .models import Customer, PolicyVersion, User
 from .problems import ProblemError
-from .snapshot import latest_fact
 
 
 def get_policy(session: Session, version: str | None = None) -> PolicyVersion:

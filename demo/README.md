@@ -51,6 +51,30 @@ uv run demo/webhooks.py story
   a signed `curl` command instead of sending, for anyone who wants to see or
   replay the raw request.
 
+### Customer data: the Direct API
+
+Two more steps post facts about the hero customer to the Case API's Direct API
+(`POST /v1/ingest/facts`) as a Direct API client (`Bearer dev-ingest`). Each one
+shows the customer's snapshot (`snapshot_hash`, derived flags, stale fact
+types) before and after:
+
+```sh
+uv run demo/webhooks.py ingest-usage        # today's active users (--active-users 48)
+uv run demo/webhooks.py ingest-ticket       # an open billing ticket: category, date, link
+```
+
+- `ingest-usage` adds a new usage fact every run, so the snapshot hash changes.
+  The hero's flags include `repeat_late_payer` and `usage_declining`, each with
+  its reason.
+- `ingest-ticket` adds an open billing ticket, so the flags gain
+  `open_billing_ticket`. Ticket text is never sent or stored.
+- If the customer has an open case (run `payment-failed` first), the case's
+  `flags` are updated and its workflow gets a `facts_changed` signal. The
+  workflow then writes a `facts_changed` entry with the new flags to the case
+  timeline.
+- The facts appear on the customer's page in the console
+  (`/customers/<id>`, linked from the case page).
+
 ### Settings
 
 | Variable | Default | |

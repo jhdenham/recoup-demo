@@ -91,7 +91,9 @@ export interface paths {
          *
          *     Before asking the workflow, the API answers `409 action_not_allowed` for a resolved case
          *     or an action not offered in the case's current state (see `CaseDetail.allowed_actions`),
-         *     and `409 workflow_not_running` if the case has no running workflow. Applied and rejected
+         *     and `409 workflow_not_running` if the case has no running workflow. For `assign_owner`
+         *     it answers `422 unknown_owner` if `owner_id` isn't a user with role `account_owner`
+         *     (the workflow can't read users). Applied and rejected
          *     actions are both stored and audited; only applied ones appear on the timeline.
          *
          *     The Temporal Update ID is derived from the `Idempotency-Key`, so a retried request
@@ -827,7 +829,7 @@ export interface paths {
         };
         /**
          * Customer context for the workflow
-         * @description Segment, owner, value and the latest fact of each type as of now (or `as_of`), with a hash the recommendation can record.
+         * @description Segment, owner, value and the latest fact of each type as of now (or `as_of`), the flags derived from them and each type's staleness, with a hash the recommendation can record.
          */
         get: operations["getCustomerSnapshot"];
         put?: never;
@@ -1061,7 +1063,8 @@ export interface components {
             owner_id?: string | null;
             next_step?: components["schemas"]["NextStep"] | null;
             attempt_count?: number;
-            flags?: ("open_billing_ticket" | "provisional_customer" | "hard_decline" | "high_value")[];
+            /** @description Flags derived from the customer's facts under the case's pinned policy (see `DerivedFlag`), plus `hard_decline` from the opening event. */
+            flags?: ("open_billing_ticket" | "provisional_customer" | "hard_decline" | "high_value" | "repeat_late_payer" | "usage_declining")[];
             policy_version: string;
             holdout: boolean;
             /** @example recovery-stripe-in_1QXyZ2LkdIwHu7ix */
@@ -1089,7 +1092,7 @@ export interface components {
             /** Format: date-time */
             at: string;
             /** @enum {string} */
-            type: "case_opened" | "payment_failed" | "payment_succeeded" | "payment_method_updated" | "invoice_overdue" | "dispute_opened" | "dispute_closed" | "support_ticket_flagged" | "mode_changed" | "access_changed" | "notice_sent" | "owner_alerted" | "action_recorded" | "recommendation_added" | "customer_linked" | "case_resolved";
+            type: "case_opened" | "payment_failed" | "payment_succeeded" | "payment_method_updated" | "invoice_overdue" | "dispute_opened" | "dispute_closed" | "support_ticket_flagged" | "mode_changed" | "access_changed" | "notice_sent" | "owner_alerted" | "action_recorded" | "recommendation_added" | "customer_linked" | "facts_changed" | "case_resolved";
             /** @example Collection suspended: promise to pay by Dec 9 */
             summary: string;
             actor: components["schemas"]["Actor"];
@@ -1353,7 +1356,7 @@ export interface components {
             /** Format: date-time */
             as_of: string;
             /** @description Shape depends on `fact_type` and `schema_version`. */
-            value: components["schemas"]["PaymentFactValue"] | components["schemas"]["SupportFactValue"] | {
+            value: components["schemas"]["PaymentFactValue"] | components["schemas"]["SupportFactValue"] | components["schemas"]["UsageDailyFactValue"] | components["schemas"]["AccountFactValue"] | {
                 [key: string]: unknown;
             };
             source: components["schemas"]["Source"];
@@ -1369,8 +1372,9 @@ export interface components {
             currency?: components["schemas"]["Currency"];
             days_late?: number;
         };
-        /** @description Ticket text is never stored, only the category, date and link. */
+        /** @description Ticket text is never stored, only the category, date and link. Other fields are rejected. */
         SupportFactValue: {
+            /** @description `true` while a billing ticket is open. */
             open_billing_ticket: boolean;
             /** @enum {string} */
             category?: "billing_complaint" | "cancellation" | "refund_request" | "other";
@@ -1378,6 +1382,46 @@ export interface components {
             ticket_url?: string;
             /** Format: date-time */
             opened_at?: string;
+        };
+        /** @description One day of product usage. */
+        UsageDailyFactValue: {
+            active_users: number;
+            /** Format: date-time */
+            last_login_at?: string | null;
+        };
+        /** @description The commercial account, from the CRM. */
+        AccountFactValue: {
+            /** @example enterprise-annual */
+            plan: string;
+            /** @description Annual contract value in minor units. */
+            contract_value: number;
+            currency: components["schemas"]["Currency"];
+            /** Format: date */
+            renewal_date?: string;
+        };
+        /** @enum {string} */
+        DerivedFlagName: "repeat_late_payer" | "usage_declining" | "open_billing_ticket" | "high_value" | "provisional_customer";
+        /** @description A flag derived from the customer's facts in the snapshot, with the reason and the facts it came from. */
+        DerivedFlag: {
+            name: components["schemas"]["DerivedFlagName"];
+            /** @example 3 failed or late payments in the last 365 days (policy: 2 or more) */
+            reason: string;
+            derived_from: {
+                fact_id: string;
+                fact_type: components["schemas"]["FactType"];
+                /** Format: date-time */
+                as_of: string;
+            }[];
+            /** @description The policy version whose thresholds were used. */
+            rules_version: string;
+        };
+        FactStaleness: {
+            /** @description `true` if the newest fact of this type is older than `limit_days`, or there is none. */
+            stale: boolean;
+            /** Format: date-time */
+            as_of?: string | null;
+            age_days?: number | null;
+            limit_days: number;
         };
         IngestCustomer: {
             /** @description The customer's ID in the sending system. */
@@ -1543,8 +1587,22 @@ export interface components {
             max_promise_days: number;
             /** @default true */
             pause_on_open_billing_ticket: boolean;
-            /** @description Minor units. */
+            /** @description Minor units. Amounts and contract values at or above it are `high_value`. */
             high_value_threshold?: number;
+            /**
+             * @description Failed or late payments within `late_payment_window_days` that make a customer a `repeat_late_payer`.
+             * @default 2
+             */
+            late_payment_count: number;
+            /** @default 365 */
+            late_payment_window_days: number;
+            /**
+             * @description Drop in average daily active users, last window against the one before, that sets `usage_declining`.
+             * @default 30
+             */
+            usage_decline_pct: number;
+            /** @default 30 */
+            usage_window_days: number;
         };
         /**
          * @example {
@@ -1808,7 +1866,10 @@ export interface components {
             customer: components["schemas"]["Customer"];
             /** Format: date-time */
             as_of: string;
+            /** @description Hash of the customer, the facts, the derived flags, the staleness and the policy version, so a recommendation can cite exactly what it saw. */
             snapshot_hash: string;
+            /** @description The policy version whose thresholds derived the flags. */
+            policy_version?: string;
             /** @description The newest fact of each type at `as_of`. */
             facts: components["schemas"]["Fact"][];
             /** @description The customer's account owner, so the workflow can name them on the timeline. */
@@ -1818,7 +1879,13 @@ export interface components {
                 /** @example Dana Ortiz */
                 display_name: string;
             };
+            flags?: components["schemas"]["DerivedFlag"][];
+            /** @description Per fact type with a staleness limit (set in days in the Case API's settings). */
+            staleness?: {
+                [key: string]: components["schemas"]["FactStaleness"];
+            };
             open_billing_ticket?: boolean;
+            /** @description Failed or late payments in the last 12 months. */
             late_payments_12m?: number;
             /** @description `true` if any fact the AI needs is older than its freshness window; the workflow then uses rules only. */
             stale: boolean;
@@ -3351,6 +3418,8 @@ export interface operations {
         parameters: {
             query?: {
                 as_of?: string;
+                /** @description The policy version whose thresholds derive the flags (the case's pinned version). Defaults to the live version. */
+                policy_version?: string;
             };
             header?: never;
             path: {

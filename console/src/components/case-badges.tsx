@@ -47,6 +47,8 @@ const flagLabel: Record<string, [string, "amber" | "red" | "violet" | "gray"]> =
   provisional_customer: ["Provisional", "violet"],
   hard_decline: ["Hard decline", "red"],
   high_value: ["High value", "gray"],
+  repeat_late_payer: ["Repeat late payer", "red"],
+  usage_declining: ["Usage declining", "amber"],
 };
 export function Flags({ flags }: { flags?: S["Case"]["flags"] }) {
   if (!flags?.length) return null;

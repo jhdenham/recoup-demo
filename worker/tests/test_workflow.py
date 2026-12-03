@@ -21,6 +21,7 @@ from recoup_shared.api_models import CaseStateWrite
 from recoup_shared.workflow_contract import (
     APPLY_ACTION_UPDATE,
     EVENT_SIGNAL,
+    FACTS_CHANGED_SIGNAL,
     STATUS_QUERY,
     TASK_QUEUE,
     WORKFLOW_TYPE,
@@ -68,6 +69,8 @@ class FakeActivities:
         self.writes: list[dict[str, Any]] = []
         self.keys: list[str] = []
         self.charge_status = "declined"
+        self.snapshot_hash = "sha256:test"
+        self.snapshot_flags: list[dict[str, Any]] = []
 
     @activity.defn(name="get_snapshot")
     async def get_snapshot(self, customer_id: str, policy_version: str) -> dict[str, Any]:
@@ -84,7 +87,9 @@ class FakeActivities:
                 "updated_at": now,
             },
             "as_of": now,
-            "snapshot_hash": "sha256:test",
+            "snapshot_hash": self.snapshot_hash,
+            "policy_version": policy_version,
+            "flags": self.snapshot_flags,
             "facts": [],
             "account_owner": {"id": "usr_owner_dana", "display_name": "Dana Ortiz"},
             "stale": False,
@@ -1033,5 +1038,48 @@ async def test_duplicate_owner_action_applies_once(env: WorkflowEnvironment) -> 
         await _settle()
         assert len(fakes.writes) == 2
         assert len(fakes.called("notify_owner")) == 2  # the first alert, then Marco's
+
+    await _run(env, fakes, test)
+
+
+async def test_facts_changed_rereads_the_snapshot(env: WorkflowEnvironment) -> None:
+    fakes = FakeActivities(ENTERPRISE)
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        before = run.last
+
+        # An ingest that changes nothing the snapshot says: read, but nothing written.
+        await run.handle.signal(
+            FACTS_CHANGED_SIGNAL,
+            {"customer_id": CUSTOMER_ID, "batch_id": "bat_1", "fact_ids": []},
+        )
+        await _until(lambda: len(fakes.called("get_snapshot")) == 2, "a second snapshot read")
+        await _settle()
+        assert len(fakes.writes) == 1
+
+        fakes.snapshot_hash = "sha256:after"
+        fakes.snapshot_flags = [
+            {
+                "name": "usage_declining",
+                "reason": "Active users down 40%",
+                "derived_from": [],
+                "rules_version": "2026-11-28.1",
+            }
+        ]
+        await run.handle.signal(
+            FACTS_CHANGED_SIGNAL,
+            {"customer_id": CUSTOMER_ID, "batch_id": "bat_2", "fact_ids": ["fct_1"]},
+        )
+        await run.writes(2)
+        [entry] = run.last["timeline"]
+        assert entry["type"] == "facts_changed"
+        assert entry["summary"] == "Customer facts changed (1 new); flags now usage_declining"
+        assert entry["data"]["snapshot_hash"] == "sha256:after"
+        assert entry["data"]["batch_ids"] == ["bat_2"]
+        # Read under the case's pinned policy; recovery carries on as it was.
+        assert fakes.called("get_snapshot")[-1] == (CUSTOMER_ID, "2026-11-28.1")
+        assert run.last["mode"] == before["mode"]
+        assert run.last["next_step"] == before["next_step"]
 
     await _run(env, fakes, test)

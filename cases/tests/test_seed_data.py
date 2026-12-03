@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from recoup_cases import seed_data as data
+from recoup_cases.seed import FACT_VALUE_MODELS
 from recoup_shared import api_models
 
 NOW = datetime(2026, 12, 2, tzinfo=UTC)
@@ -57,12 +58,7 @@ def test_facts_validate_and_include_an_open_billing_ticket() -> None:
     open_tickets = 0
     for c in data.CUSTOMERS:
         for fact in data.facts_for(c, NOW):
-            model = (
-                api_models.PaymentFactValue
-                if fact["fact_type"] == "payment"
-                else api_models.SupportFactValue
-            )
-            value = model.model_validate(fact["value"])
+            value = FACT_VALUE_MODELS[fact["fact_type"]].model_validate(fact["value"])
             open_tickets += getattr(value, "open_billing_ticket", False) is True
     assert open_tickets >= 1
 
@@ -71,3 +67,25 @@ def test_crm_mapping_rule() -> None:
     assert [(r["source"], r["field_path"], r["id_type"]) for r in data.MAPPING_RULES] == [
         ("stripe", "metadata.crm_account_id", "account")
     ]
+
+
+def test_hero_history_shows_late_payments_and_falling_usage() -> None:
+    hero = next(c for c in data.CUSTOMERS if c.key == data.HERO_CUSTOMER_KEY)
+    facts = data.facts_for(hero, NOW)
+    late = [f for f in facts if f["fact_type"] == "payment" and f["value"]["event"] == "paid_late"]
+    assert len(late) >= 2
+    usage = sorted((f for f in facts if f["fact_type"] == "usage_daily"), key=lambda f: f["as_of"])
+    assert len(usage) == 60
+    first, last = usage[:30], usage[30:]
+    avg = lambda rows: sum(r["value"]["active_users"] for r in rows) / len(rows)  # noqa: E731
+    assert avg(last) <= avg(first) * 0.7  # down 30% or more
+    # Support facts carry category, date and link only.
+    for c in data.CUSTOMERS:
+        for f in data.facts_for(c, NOW):
+            if f["fact_type"] == "support":
+                assert set(f["value"]) <= {
+                    "open_billing_ticket",
+                    "category",
+                    "ticket_url",
+                    "opened_at",
+                }

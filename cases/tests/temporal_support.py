@@ -2,8 +2,9 @@
 
 The stand-in implements the shared workflow contract (`recoup_shared.workflow_contract`)
 the way the real recovery workflow must: it accepts the start input, the `event` signal
-(ignoring an `event_id` it has seen), the `get_status` query and the `apply_action` Update
-with a validator. It records what it received so tests can check it.
+(ignoring an `event_id` it has seen), the `facts_changed` signal, the `get_status` query
+and the `apply_action` Update with a validator. It records what it received so tests can
+check it.
 """
 
 import asyncio
@@ -25,6 +26,7 @@ from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 from recoup_shared.workflow_contract import (
     APPLY_ACTION_UPDATE,
     EVENT_SIGNAL,
+    FACTS_CHANGED_SIGNAL,
     STATUS_QUERY,
     TASK_QUEUE,
     WORKFLOW_TYPE,
@@ -42,6 +44,7 @@ class StandInRecoveryWorkflow:
         self.start: dict[str, Any] | None = None
         self.event_ids: list[str] = []
         self.applied: list[str] = []
+        self.facts_changed: list[dict[str, Any]] = []
         self.done = False
 
     @workflow.run
@@ -57,6 +60,10 @@ class StandInRecoveryWorkflow:
         if event["type"] == "payment_succeeded":
             self.done = True
 
+    @workflow.signal(name=FACTS_CHANGED_SIGNAL)
+    def on_facts_changed(self, payload: dict[str, Any]) -> None:
+        self.facts_changed.append(payload)
+
     @workflow.query(name=STATUS_QUERY)
     def get_status(self) -> dict[str, Any]:
         return {
@@ -66,6 +73,7 @@ class StandInRecoveryWorkflow:
             "start": self.start,
             "event_ids": self.event_ids,
             "applied": self.applied,
+            "facts_changed": self.facts_changed,
         }
 
     @workflow.update(name=APPLY_ACTION_UPDATE)

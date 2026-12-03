@@ -6,10 +6,15 @@
     uv run demo/webhooks.py promise-to-pay
     uv run demo/webhooks.py payment-succeeded
     uv run demo/webhooks.py status
+    uv run demo/webhooks.py ingest-usage        # Direct API: a usage fact (changes the snapshot)
+    uv run demo/webhooks.py ingest-ticket       # Direct API: an open billing ticket
 
 Webhooks are signed the way Stripe signs them: `Stripe-Signature: t=<unix>,v1=<hex>`, where
 the hex is an HMAC-SHA256 of `"<t>.<raw body>"` with the webhook secret. The last event,
 invoice and case are kept in `demo/.state.json` (gitignored) so steps can run one at a time.
+
+The ingest steps post facts to the Case API's Direct API (`POST /v1/ingest/facts`) as a
+Direct API client, and show the customer's snapshot hash and flags before and after.
 
 Settings (environment, or `.env` for the secret and Case API URL):
   STRIPE_WEBHOOK_SECRET   signing secret, the same one the gateway uses (whsec_local_demo)
@@ -34,7 +39,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +54,7 @@ STATE_FILE = DEMO_DIR / ".state.json"
 HERO_CUSTOMER_ID = "cus_Qx81NwAnLy7ix"
 OWNER_TOKEN = "dev-owner"  # Dana Ortiz, the hero customer's account owner
 VIEWER_TOKEN = "dev-admin"
+INGEST_TOKEN = "dev-ingest"  # a Direct API client (ingest:write)
 
 
 # ───────────────────────── config and state ─────────────────────────
@@ -239,6 +245,112 @@ def payment_succeeded(cfg: Config, state: dict[str, Any], *, print_curl: bool = 
     send_webhook(cfg, state, raw, f"payment succeeded ({event['id']})", print_curl=print_curl)
 
 
+# ───────────────────────── Direct API ingest ─────────────────────────
+
+
+def usage_fact(stripe_customer_id: str, active_users: int, now: datetime) -> dict[str, Any]:
+    """Today's usage for the customer, from the product's analytics, matched by Stripe ID."""
+    return {
+        "match": {"source": "stripe", "id_type": "customer", "external_id": stripe_customer_id},
+        "fact_type": "usage_daily",
+        "as_of": now.isoformat(),
+        "value": {
+            "active_users": active_users,
+            "last_login_at": (now - timedelta(minutes=20)).isoformat(),
+        },
+        "source": "product",
+        "source_ref": f"usage_demo_{uuid.uuid4().hex[:12]}",
+    }
+
+
+def ticket_fact(stripe_customer_id: str, now: datetime) -> dict[str, Any]:
+    """An open billing ticket: category, date and link only (ticket text is never sent)."""
+    ticket = f"{secrets.randbelow(90000) + 10000}"
+    return {
+        "match": {"source": "stripe", "id_type": "customer", "external_id": stripe_customer_id},
+        "fact_type": "support",
+        "as_of": now.isoformat(),
+        "value": {
+            "open_billing_ticket": True,
+            "category": "billing_complaint",
+            "ticket_url": f"https://support.example.com/tickets/{ticket}",
+            "opened_at": now.isoformat(),
+        },
+        "source": "zendesk",
+        "source_ref": f"zd_demo_{ticket}",
+    }
+
+
+def find_customer(cfg: Config) -> str:
+    """The Case API's ID for the story's Stripe customer."""
+    response = httpx.get(
+        f"{cfg.case_api_url}/v1/customers",
+        params={"q": cfg.customer_id},
+        headers={"Authorization": f"Bearer {VIEWER_TOKEN}"},
+        timeout=15,
+    )
+    if not response.is_success:
+        show("find customer", response)
+    found = response.json().get("data") or []
+    if not found:
+        raise StepFailed(f"No customer with Stripe ID {cfg.customer_id}: seed the database first")
+    return found[0]["id"]
+
+
+def snapshot(cfg: Config, customer_id: str) -> dict[str, Any]:
+    response = httpx.get(
+        f"{cfg.case_api_url}/v1/internal/customers/{customer_id}/snapshot",
+        headers={"Authorization": f"Bearer {Settings().worker_api_token}"},
+        timeout=15,
+    )
+    if not response.is_success:
+        show("snapshot", response)
+    return response.json()
+
+
+def snapshot_summary(snap: dict[str, Any]) -> str:
+    flags = ", ".join(f["name"] for f in snap.get("flags") or []) or "none"
+    stale = [t for t, s in (snap.get("staleness") or {}).items() if s.get("stale")]
+    return (
+        f"snapshot_hash={snap.get('snapshot_hash')}\n   flags: {flags}"
+        f"\n   stale: {', '.join(stale) or 'nothing'}"
+    )
+
+
+def ingest_fact(cfg: Config, record: dict[str, Any], title: str) -> None:
+    """Post one fact and show what it did to the customer's snapshot."""
+    customer_id = find_customer(cfg)
+    before = snapshot(cfg, customer_id)
+    response = httpx.post(
+        f"{cfg.case_api_url}/v1/ingest/facts",
+        json={"records": [record]},
+        headers={
+            "Authorization": f"Bearer {INGEST_TOKEN}",
+            "Idempotency-Key": f"demo-{uuid.uuid4()}",
+        },
+        timeout=30,
+    )
+    show(title, response)
+    after = snapshot(cfg, customer_id)
+    print(f"\n   before: {snapshot_summary(before)}")
+    print(f"   after:  {snapshot_summary(after)}")
+    changed = before.get("snapshot_hash") != after.get("snapshot_hash")
+    print(f"\n   snapshot_hash {'changed' if changed else 'unchanged'}")
+    for flag in after.get("flags") or []:
+        print(f"   · {flag['name']}: {flag['reason']}")
+
+
+def ingest_usage(cfg: Config, *, active_users: int = 48) -> None:
+    now = datetime.now(UTC)
+    record = usage_fact(cfg.customer_id, active_users, now)
+    ingest_fact(cfg, record, f"usage fact: {active_users} active users today")
+
+
+def ingest_ticket(cfg: Config) -> None:
+    record = ticket_fact(cfg.customer_id, datetime.now(UTC))
+    ingest_fact(cfg, record, f"open billing ticket {record['value']['ticket_url']}")
+
+
 def get_case(cfg: Config, case_id: str) -> httpx.Response:
     return httpx.get(
         f"{cfg.case_api_url}/v1/cases/{case_id}",
@@ -303,6 +415,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="show the story's case")
     sub.add_parser("story", help="run 01-04 in order")
     sub.add_parser("reset", help="forget the stored event, invoice and case")
+    usage = sub.add_parser("ingest-usage", help="Direct API: post today's usage for the customer")
+    usage.add_argument("--active-users", type=int, default=48, help="today's active users")
+    sub.add_parser("ingest-ticket", help="Direct API: post an open billing ticket")
     for name in ("payment-failed", "replay", "payment-succeeded"):
         sub.choices[name].add_argument(
             "--print-curl", action="store_true", help="print a signed curl command, don't send"
@@ -326,6 +441,10 @@ def main(argv: list[str] | None = None) -> int:
                 status(cfg, state)
             case "story":
                 story(cfg, state)
+            case "ingest-usage":
+                ingest_usage(cfg, active_users=args.active_users)
+            case "ingest-ticket":
+                ingest_ticket(cfg)
             case "reset":
                 state.clear()
                 print("Forgot the stored event, invoice and case.")

@@ -13,10 +13,10 @@ from recoup_shared.settings import Settings
 from ..auth import CurrentUser, Principal, authorize, get_case_or_404, visible_cases
 from ..case_rules import allowed_actions
 from ..db import TENANT_ID, SessionDep
+from ..facts import latest_fact
 from ..models import Case, CaseTimelineEntry, Customer
 from ..pagination import DEFAULT_LIMIT, MAX_LIMIT, escape_like, paginate
 from ..serialize import case_dict, case_model, timeline_entry
-from ..snapshot import latest_fact
 from ..temporal import live_status
 
 router = APIRouter(dependencies=[Depends(authorize)])

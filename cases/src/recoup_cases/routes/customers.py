@@ -13,10 +13,10 @@ from recoup_shared import api_models
 
 from ..auth import CurrentUser, authorize, get_customer_or_404, visible_cases, visible_customers
 from ..db import TENANT_ID, SessionDep
+from ..facts import latest_facts
 from ..models import Case, Customer, CustomerFact, CustomerIdentity
 from ..pagination import DEFAULT_LIMIT, MAX_LIMIT, escape_like, paginate
 from ..serialize import case_model, customer_model, fact_model, identity_model, open_case_count
-from ..snapshot import latest_facts
 
 router = APIRouter(dependencies=[Depends(authorize)])
 
