@@ -160,3 +160,7 @@ def test_ingest_records_pass_the_case_api_checks() -> None:
     assert again["source_ref"] != usage["source_ref"]
     # Support facts carry category, date and link only.
     assert set(ticket["value"]) == {"open_billing_ticket", "category", "ticket_url", "opened_at"}
+    # close-ticket posts the same shape with the ticket closed; the newest support fact wins.
+    closed = webhooks.ticket_fact(webhooks.HERO_CUSTOMER_ID, now, is_open=False)
+    assert IngestFact.model_validate(closed).fact_type.value == "support"
+    assert closed["value"]["open_billing_ticket"] is False

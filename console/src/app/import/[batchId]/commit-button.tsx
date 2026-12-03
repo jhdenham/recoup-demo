@@ -1,25 +1,21 @@
 "use client";
 
-import { useState } from "react";
-import { useFormStatus } from "react-dom";
-import { btn } from "@/components/ui";
-import { commitBatch } from "../actions";
+import { useActionState, useState } from "react";
+import { btn, ProblemCard } from "@/components/ui";
+import { commitBatch, type UploadState } from "../actions";
 
 export function CommitButton({ batchId }: { batchId: string }) {
   const [key] = useState(() => crypto.randomUUID());
+  const [state, formAction, pending] = useActionState<UploadState, FormData>(commitBatch.bind(null, batchId), {});
   return (
-    <form action={commitBatch.bind(null, batchId)}>
-      <input type="hidden" name="idempotency_key" value={key} />
-      <Submit />
-    </form>
-  );
-}
-
-function Submit() {
-  const { pending } = useFormStatus();
-  return (
-    <button className={btn.primary} disabled={pending}>
-      {pending ? "Committing…" : "Commit import"}
-    </button>
+    <div className="space-y-2">
+      <form action={formAction}>
+        <input type="hidden" name="idempotency_key" value={key} />
+        <button className={btn.primary} disabled={pending}>
+          {pending ? "Committing…" : "Commit import"}
+        </button>
+      </form>
+      {state.problem && <ProblemCard problem={state.problem} />}
+    </div>
   );
 }

@@ -57,7 +57,7 @@ export default async function ImportPage() {
                     </td>
                     <td className={`${td} text-right tabular-nums`}>{b.rows_in}</td>
                     <td className={`${td} text-right tabular-nums`}>
-                      {b.match_rate !== undefined ? `${Math.round(b.match_rate * 100)}%` : "—"}
+                      {b.match_rate != null ? `${Math.round(b.match_rate * 100)}%` : "—"}
                     </td>
                     <td className={`${td} text-slate-500`}>{relative(b.created_at, now)}</td>
                   </tr>

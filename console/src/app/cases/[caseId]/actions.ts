@@ -57,23 +57,29 @@ export async function takeAction(caseId: string, _prev: FormState, form: FormDat
   return {
     ok: true,
     at: Date.now(),
-    message: `${data.status === "accepted" ? "Sent to the workflow (signal)" : "Applied by the workflow (Update)"}${replay ? ", replayed from an earlier identical request" : ""}.`,
+    message: `${data.status === "accepted" ? "Accepted; the workflow will apply it" : "Applied by the workflow (Update)"}${replay ? ", replayed from an earlier identical request" : ""}.`,
   };
 }
 
+export type DecisionState = { problem?: Problem };
+
+/** Accept or override a recommendation; the form's submit button carries the decision. */
 export async function decideRecommendation(
   caseId: string,
   recommendationId: string,
-  decision: "accepted" | "overridden",
+  _prev: DecisionState,
   form: FormData,
-) {
+): Promise<DecisionState> {
+  const decision = String(form.get("decision")) === "overridden" ? "overridden" : "accepted";
   const client = await api();
-  await client.POST("/v1/cases/{case_id}/recommendations/{recommendation_id}/decision", {
+  const { error, response } = await client.POST("/v1/cases/{case_id}/recommendations/{recommendation_id}/decision", {
     params: {
       path: { case_id: caseId, recommendation_id: recommendationId },
-      header: { "Idempotency-Key": String(form.get("idempotency_key")) },
+      header: { "Idempotency-Key": `${String(form.get("idempotency_key"))}-${decision}` },
     },
     body: { decision },
   });
+  if (error) return { problem: asProblem(error, response) };
   refresh();
+  return {};
 }

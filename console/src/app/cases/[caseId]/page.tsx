@@ -5,6 +5,7 @@ import { requestTime } from "@/lib/time";
 import { dateTime, humanize, money, relative } from "@/lib/format";
 import { AccessBadge, Flags, KindBadge, ModeBadge, SegmentLabel, StateBadge } from "@/components/case-badges";
 import { Badge, Card, Dl, Empty, ProblemCard } from "@/components/ui";
+import { AutoRefresh } from "@/components/auto-refresh";
 import { ActionPanel } from "./action-panel";
 import { RecommendationButtons } from "./recommendation-buttons";
 
@@ -12,13 +13,14 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
   const { caseId } = await params;
   const client = await api();
   const path = { params: { path: { case_id: caseId } } };
-  const [detail, timeline, actions, recs] = await Promise.all([
+  const [detail, timeline, actions, recs, me] = await Promise.all([
     client.GET("/v1/cases/{case_id}", path),
     client.GET("/v1/cases/{case_id}/timeline", {
       params: { path: { case_id: caseId }, query: { order: "desc", limit: 100 } },
     }),
     client.GET("/v1/cases/{case_id}/actions", path),
     client.GET("/v1/cases/{case_id}/recommendations", path),
+    client.GET("/v1/me"),
   ]);
 
   const c = detail.data;
@@ -32,10 +34,15 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
   }
   const now = await requestTime();
   const owner = c.owner_id ? ownerName(c.owner_id) : "Unassigned";
+  // Actions are Updates to the case's workflow, so they need one running. Seeded sample cases
+  // (and finished cases) have none; say so instead of offering actions that would fail.
+  const running = c.live && c.state !== "resolved";
+  const canDecide = running && c.allowed_actions.length > 0 && !!me.data?.scopes.includes("cases:act");
 
   return (
     <>
       <BackLink />
+      {running && <AutoRefresh everyMs={4000} label="Following the workflow: this page updates as it changes." />}
       <div className="mb-5 flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
@@ -100,7 +107,14 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
                       {c.workflow_id}
                     </span>,
                   ],
-                  ["Live status", c.live ? "From workflow query" : "From case store (Temporal unreachable)"],
+                  [
+                    "Live status",
+                    c.live
+                      ? "From workflow query"
+                      : c.state === "resolved"
+                        ? "From case store (workflow finished)"
+                        : "From case store (no running workflow, or Temporal unreachable)",
+                  ],
                 ]}
               />
             </div>
@@ -137,7 +151,14 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
 
         <div className="space-y-4">
           <Card title="Take an action">
-            <ActionPanel caseId={c.id} allowed={c.allowed_actions} />
+            {running || c.state === "resolved" ? (
+              <ActionPanel caseId={c.id} allowed={running ? c.allowed_actions : []} />
+            ) : (
+              <p className="text-sm text-slate-500">
+                No running workflow for this case, so actions can&apos;t be applied. Seeded sample cases have no
+                workflow; cases opened by a webhook do.
+              </p>
+            )}
           </Card>
 
           <Card title="AI suggestion">
@@ -174,7 +195,7 @@ export default async function CasePage({ params }: PageProps<"/cases/[caseId]">)
                         <Badge tone={r.decision === "accepted" ? "green" : "gray"}>{humanize(r.decision)}</Badge>
                       ) : !latest ? (
                         <Badge tone="gray">Superseded</Badge>
-                      ) : c.allowed_actions.length > 0 ? (
+                      ) : canDecide ? (
                         <RecommendationButtons caseId={c.id} recommendationId={r.id} />
                       ) : null}
                     </div>

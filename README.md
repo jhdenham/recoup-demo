@@ -97,7 +97,7 @@ pnpm dev:all        # or: mock Case API on :4010 + console on :3000
 ```
 
 See [`console/README.md`](console/README.md) for details, and
-[`docs/demo.md`](docs/demo.md) to set up and run the demo end to end.
+[`demo/RUNBOOK.md`](demo/RUNBOOK.md) to set up and run the demo end to end.
 
 ## Development
 

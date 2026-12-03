@@ -208,7 +208,7 @@ Each flag carries:
 ```jsonc
 // GET /v1/internal/customers/cus_Qx81NwAnLy7ix/snapshot (abridged)
 {
-  "customer": { "id": "cus_Qx81NwAnLy7ix", "display_name": "Northwind Traders", "segment": "enterprise" },
+  "customer": { "id": "cus_Qx81NwAnLy7ix", "display_name": "Northwind Analytics", "segment": "enterprise" },
   "account_owner": { "id": "usr_owner_dana", "display_name": "Dana Ortiz" },
   "as_of": "2026-12-03T14:00:00Z",
   "policy_version": "...",

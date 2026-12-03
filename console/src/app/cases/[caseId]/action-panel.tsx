@@ -8,39 +8,32 @@ import { takeAction, type FormState } from "./actions";
 
 type ActionType = components["schemas"]["ActionType"];
 
-const META: Record<ActionType, { label: string; help: string; temporal: string; status?: "stubbed" | "planned" }> = {
+const META: Record<ActionType, { label: string; help: string; status?: "stubbed" | "planned" }> = {
   start_outreach: {
     label: "Start outreach",
     help: "You're contacting the customer. Automated messages are held while you do.",
-    temporal: "Signal outreach_started",
   },
   log_outcome: {
     label: "Log outcome",
     help: "Record what the customer said. The workflow checks it against policy.",
-    temporal: "Update log_owner_outcome",
   },
   pause: {
     label: "Pause collection",
     help: "Stop automatic collection for a few days, for example during a billing question.",
-    temporal: "Update support_action",
   },
   resume: {
     label: "Resume collection",
     help: "Restart collection. On Stripe this resumes in managed mode until A1 is verified.",
-    temporal: "Update support_action",
   },
-  extend_grace: { label: "Extend grace", help: "Push the next access change back.", temporal: "Update support_action" },
-  waive: { label: "Waive", help: "Waive a late fee, or undo an access downgrade.", temporal: "Update support_action" },
+  extend_grace: { label: "Extend grace", help: "Push the next access change back." },
+  waive: { label: "Waive", help: "Waive a late fee, or undo an access downgrade." },
   assign_owner: {
     label: "Assign owner",
     help: "Hand the case to another account owner.",
-    temporal: "Signal owner_assigned",
-    status: "stubbed",
   },
   write_off: {
     label: "Write off",
     help: "Write off part or all of the balance.",
-    temporal: "Update support_action",
     status: "planned",
   },
 };
@@ -90,7 +83,7 @@ export function ActionPanel({ caseId, allowed }: { caseId: string; allowed: Acti
           <input type="hidden" name="idempotency_key" value={key} />
           <p className="text-sm text-slate-600">{meta.help}</p>
           <p className="flex items-center gap-2 font-mono text-[11px] text-slate-500">
-            {meta.temporal} {meta.status && <StatusTag status={meta.status} />}
+            Temporal Update apply_action, checked by its validator {meta.status && <StatusTag status={meta.status} />}
           </p>
 
           {type === "start_outreach" && (

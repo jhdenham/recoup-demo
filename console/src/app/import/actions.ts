@@ -26,10 +26,12 @@ export async function uploadCsv(_prev: UploadState, form: FormData): Promise<Upl
   redirect(`/import/${data.id}`);
 }
 
-export async function commitBatch(batchId: string, form: FormData) {
+export async function commitBatch(batchId: string, _prev: UploadState, form: FormData): Promise<UploadState> {
   const client = await api();
-  await client.POST("/v1/ingest/batches/{batch_id}/commit", {
+  const { error, response } = await client.POST("/v1/ingest/batches/{batch_id}/commit", {
     params: { path: { batch_id: batchId }, header: { "Idempotency-Key": String(form.get("idempotency_key")) } },
   });
+  if (error) return { problem: asProblem(error, response) };
   refresh();
+  return {};
 }

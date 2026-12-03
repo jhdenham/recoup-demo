@@ -22,7 +22,7 @@
       "currency": "usd",
       "customer": "cus_Qx81NwAnLy7ix",
       "customer_email": "ap@northwind.example",
-      "customer_name": "Northwind Traders",
+      "customer_name": "Northwind Analytics",
       "hosted_invoice_url": "https://invoice.stripe.com/i/acct_test/test_demo",
       "livemode": false,
       "metadata": {},

@@ -8,6 +8,7 @@
     uv run demo/webhooks.py status
     uv run demo/webhooks.py ingest-usage        # Direct API: a usage fact (changes the snapshot)
     uv run demo/webhooks.py ingest-ticket       # Direct API: an open billing ticket
+    uv run demo/webhooks.py close-ticket        # Direct API: the ticket is closed (flag clears)
 
 Webhooks are signed the way Stripe signs them: `Stripe-Signature: t=<unix>,v1=<hex>`, where
 the hex is an HMAC-SHA256 of `"<t>.<raw body>"` with the webhook secret. The last event,
@@ -263,15 +264,16 @@ def usage_fact(stripe_customer_id: str, active_users: int, now: datetime) -> dic
     }
 
 
-def ticket_fact(stripe_customer_id: str, now: datetime) -> dict[str, Any]:
-    """An open billing ticket: category, date and link only (ticket text is never sent)."""
+def ticket_fact(stripe_customer_id: str, now: datetime, *, is_open: bool = True) -> dict[str, Any]:
+    """A billing ticket, open or closed: category, date and link only (ticket text is never
+    sent). The newest support fact wins, so a closed one clears `open_billing_ticket`."""
     ticket = f"{secrets.randbelow(90000) + 10000}"
     return {
         "match": {"source": "stripe", "id_type": "customer", "external_id": stripe_customer_id},
         "fact_type": "support",
         "as_of": now.isoformat(),
         "value": {
-            "open_billing_ticket": True,
+            "open_billing_ticket": is_open,
             "category": "billing_complaint",
             "ticket_url": f"https://support.example.com/tickets/{ticket}",
             "opened_at": now.isoformat(),
@@ -351,6 +353,12 @@ def ingest_ticket(cfg: Config) -> None:
     ingest_fact(cfg, record, f"open billing ticket {record['value']['ticket_url']}")
 
 
+def close_ticket(cfg: Config) -> None:
+    """Undo `ingest-ticket`, so the customer's next case isn't held for a billing ticket."""
+    record = ticket_fact(cfg.customer_id, datetime.now(UTC), is_open=False)
+    ingest_fact(cfg, record, "billing ticket closed")
+
+
 def get_case(cfg: Config, case_id: str) -> httpx.Response:
     return httpx.get(
         f"{cfg.case_api_url}/v1/cases/{case_id}",
@@ -418,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     usage = sub.add_parser("ingest-usage", help="Direct API: post today's usage for the customer")
     usage.add_argument("--active-users", type=int, default=48, help="today's active users")
     sub.add_parser("ingest-ticket", help="Direct API: post an open billing ticket")
+    sub.add_parser("close-ticket", help="Direct API: close the billing ticket (clears the flag)")
     for name in ("payment-failed", "replay", "payment-succeeded"):
         sub.choices[name].add_argument(
             "--print-curl", action="store_true", help="print a signed curl command, don't send"
@@ -445,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
                 ingest_usage(cfg, active_users=args.active_users)
             case "ingest-ticket":
                 ingest_ticket(cfg)
+            case "close-ticket":
+                close_ticket(cfg)
             case "reset":
                 state.clear()
                 print("Forgot the stored event, invoice and case.")
