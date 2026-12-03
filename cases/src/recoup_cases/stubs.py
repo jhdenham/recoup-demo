@@ -254,6 +254,9 @@ def register_stub_routes(
                     name=f"stub:{operation_id}",
                     include_in_schema=False,
                     dependencies=list(dependencies or ()) if _is_secured(spec, operation) else None,
+                    # So app.dependency_overrides reach stubs as they do routes added via
+                    # app.add_api_route (tests swap in personas that need no database).
+                    dependency_overrides_provider=app,
                 )
             )
             added.append(operation_id)
