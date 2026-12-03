@@ -20,6 +20,7 @@ from temporalio.worker import Worker
 from recoup_shared.api_models import CaseStateWrite
 from recoup_shared.workflow_contract import (
     APPLY_ACTION_UPDATE,
+    CONTEXT_CHANGED_SIGNAL,
     EVENT_SIGNAL,
     FACTS_CHANGED_SIGNAL,
     STATUS_QUERY,
@@ -73,17 +74,23 @@ class FakeActivities:
         self.snapshot_flags: list[dict[str, Any]] = []
         self.stored: list[tuple[str, dict[str, Any]]] = []  # (key, recommendation)
         self.store_fails = False
+        # Customers other than Northwind: ID -> (display name, account owner or None).
+        self.customers: dict[str, tuple[str, dict[str, str] | None]] = {}
 
     @activity.defn(name="get_snapshot")
     async def get_snapshot(self, customer_id: str, policy_version: str) -> dict[str, Any]:
         self.calls.append(("get_snapshot", (customer_id, policy_version)))
         now = datetime.now(UTC).isoformat()
+        name, owner = self.customers.get(
+            customer_id,
+            ("Northwind Analytics", {"id": "usr_owner_dana", "display_name": "Dana Ortiz"}),
+        )
         return {
             "customer": {
                 "id": customer_id,
-                "display_name": "Northwind Analytics",
+                "display_name": name,
                 "segment": self.decision["segment"],
-                "account_owner_id": "usr_owner_dana",
+                "account_owner_id": owner["id"] if owner else None,
                 "status": "active",
                 "created_at": now,
                 "updated_at": now,
@@ -93,7 +100,7 @@ class FakeActivities:
             "policy_version": policy_version,
             "flags": self.snapshot_flags,
             "facts": [],
-            "account_owner": {"id": "usr_owner_dana", "display_name": "Dana Ortiz"},
+            "account_owner": owner,
             "stale": False,
         }
 
@@ -1108,6 +1115,46 @@ async def test_facts_changed_rereads_the_snapshot(env: WorkflowEnvironment) -> N
         assert fakes.called("get_snapshot")[-1] == (CUSTOMER_ID, "2026-11-28.1")
         assert run.last["mode"] == before["mode"]
         assert run.last["next_step"] == before["next_step"]
+
+    await _run(env, fakes, test)
+
+
+async def test_context_changed_follows_the_linked_customer(env: WorkflowEnvironment) -> None:
+    linked = "cus_01JLINK0000000000000000000"
+    fakes = FakeActivities(ENTERPRISE)
+    fakes.customers = {
+        CUSTOMER_ID: ("acme-labs.io (provisional)", None),
+        linked: ("Acme Labs", {"id": "usr_owner_marco", "display_name": "Marco Bianchi"}),
+    }
+
+    async def test(run: Run) -> None:
+        await run.start(_event())
+        before = run.last
+        fakes.snapshot_hash = "sha256:linked"
+        await run.handle.signal(
+            CONTEXT_CHANGED_SIGNAL,
+            {"customer_id": linked, "previous_customer_id": CUSTOMER_ID, "reason": None},
+        )
+        await run.writes(2)
+        moved, alerted = run.last["timeline"]
+        assert moved["type"] == "facts_changed"
+        assert moved["summary"] == (
+            "Now recovering for Acme Labs (was acme-labs.io (provisional)); flags now none"
+        )
+        assert moved["data"]["customer_id"] == linked
+        assert alerted["type"] == "owner_alerted"
+        assert alerted["summary"].startswith("Marco Bianchi alerted by email and Slack")
+        assert "owner_id" not in run.last  # the Case API already wrote the new owner
+        assert "Marco Bianchi: Acme Labs's case" in fakes.called("notify_owner")[-1][1]
+        assert fakes.called("get_snapshot")[-1] == (linked, "2026-11-28.1")
+        assert run.last["mode"] == before["mode"]
+
+        # Later ingests read the linked customer.
+        await run.handle.signal(
+            FACTS_CHANGED_SIGNAL, {"customer_id": linked, "batch_id": "bat_1", "fact_ids": []}
+        )
+        await _until(lambda: len(fakes.called("get_snapshot")) == 3, "a third snapshot read")
+        assert fakes.called("get_snapshot")[-1] == (linked, "2026-11-28.1")
 
     await _run(env, fakes, test)
 

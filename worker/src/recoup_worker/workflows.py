@@ -54,6 +54,12 @@ customer (it has already refreshed the case's `flags`). The workflow reads the s
 again under its pinned policy and notes the new flags and snapshot hash on the timeline.
 Recovery doesn't change course on it: the assessment advises, a person decides.
 
+Relinking: the Case API sends `context_changed` when someone links the unmatched payment
+that opened the case to a real customer (the case was under a provisional one). The
+workflow reads that customer's snapshot from then on, alerts their account owner (unless
+an `assign_owner` already chose one), and notes the change. Like facts, it doesn't change
+the pinned policy decision.
+
 Assessment: when the case opens, and whenever the snapshot hash changes, the workflow asks
 `assess_case` for an advisory recommendation from the snapshot it just read and stores it
 with `store_recommendation` (keyed by run and snapshot hash). The workflow never acts on
@@ -92,11 +98,13 @@ with workflow.unsafe.imports_passed_through():
     )
     from recoup_shared.workflow_contract import (
         APPLY_ACTION_UPDATE,
+        CONTEXT_CHANGED_SIGNAL,
         EVENT_SIGNAL,
         FACTS_CHANGED_SIGNAL,
         STATUS_QUERY,
         WORKFLOW_TYPE,
         ApplyActionInput,
+        ContextChanged,
         FactsChanged,
         RecoveryStart,
     )
@@ -185,6 +193,8 @@ class RecoveryWorkflow:
         self._seen: set[str] = {first.event_id}
         self._pending: list[DomainEvent] = []
         self._facts_changed: list[FactsChanged] = []  # ingests not looked at yet
+        self._context_changed: list[ContextChanged] = []  # links not looked at yet
+        self._customer_id = self._start.customer_id  # changes when the case is relinked
         self._snapshot_hash: str | None = None
         self._expected_version = self._start.version
         self._state = "pending_start"
@@ -236,6 +246,10 @@ class RecoveryWorkflow:
     @workflow.signal(name=FACTS_CHANGED_SIGNAL)
     def facts_changed(self, payload: dict[str, Any]) -> None:
         self._facts_changed.append(FactsChanged.model_validate(payload))
+
+    @workflow.signal(name=CONTEXT_CHANGED_SIGNAL)
+    def context_changed(self, payload: dict[str, Any]) -> None:
+        self._context_changed.append(ContextChanged.model_validate(payload))
 
     @workflow.update(name=APPLY_ACTION_UPDATE)
     async def apply_action(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -383,6 +397,9 @@ class RecoveryWorkflow:
             if self._pending:
                 await self._handle(self._pending.pop(0))
                 continue
+            if self._context_changed:
+                await self._relink()
+                continue
             if self._facts_changed:
                 await self._reread_facts()
                 continue
@@ -394,7 +411,12 @@ class RecoveryWorkflow:
             timeout = (step.at - workflow.now()) if step is not None else None
             with contextlib.suppress(TimeoutError):  # a timer is due
                 await workflow.wait_condition(
-                    lambda: bool(self._pending or self._unwritten or self._facts_changed),
+                    lambda: bool(
+                        self._pending
+                        or self._unwritten
+                        or self._facts_changed
+                        or self._context_changed
+                    ),
                     timeout=timeout,
                 )
         await workflow.wait_condition(workflow.all_handlers_finished)
@@ -404,13 +426,13 @@ class RecoveryWorkflow:
         start = self._start
         snapshot = CustomerSnapshot.model_validate(
             await self._act(
-                RecoveryActivities.get_snapshot, start.customer_id, start.policy_version
+                RecoveryActivities.get_snapshot, self._customer_id, start.policy_version
             )
         )
         decision = PolicyDecision.model_validate(
             await self._act(
                 RecoveryActivities.evaluate_policy,
-                start.customer_id,
+                self._customer_id,
                 start.policy_version,
                 self._amount_due or 0,
                 self._currency,
@@ -514,9 +536,10 @@ class RecoveryWorkflow:
         batches, self._facts_changed = self._facts_changed, []
         snapshot = CustomerSnapshot.model_validate(
             await self._act(
-                RecoveryActivities.get_snapshot, self._start.customer_id, self._start.policy_version
+                RecoveryActivities.get_snapshot, self._customer_id, self._start.policy_version
             )
         )
+        self._customer_name = snapshot.customer.display_name  # a roster may have renamed them
         if snapshot.snapshot_hash == self._snapshot_hash:
             return  # nothing the snapshot says has changed
         self._snapshot_hash = snapshot.snapshot_hash
@@ -543,6 +566,67 @@ class RecoveryWorkflow:
                 )
             ]
         )
+        await self._assess(snapshot)
+
+    async def _relink(self) -> None:
+        """The case moved to another customer: read their snapshot, take their account
+        owner (unless someone assigned one), and note it. The pinned policy decision
+        stands; a person decides whether the new customer changes the course."""
+        change = self._context_changed[-1]
+        self._context_changed = []
+        if change.customer_id == self._customer_id:
+            return
+        self._customer_id = change.customer_id
+        self._facts_changed = []  # the new snapshot covers them
+        snapshot = CustomerSnapshot.model_validate(
+            await self._act(
+                RecoveryActivities.get_snapshot, self._customer_id, self._start.policy_version
+            )
+        )
+        previous_name = self._customer_name
+        self._customer_name = snapshot.customer.display_name
+        self._snapshot_hash = snapshot.snapshot_hash
+        flags = [f.name.value for f in snapshot.flags or []]
+        summary = (
+            f"Now recovering for {self._customer_name} (was {previous_name}); flags now "
+            f"{', '.join(flags) if flags else 'none'}"
+        )
+        if snapshot.stale:
+            summary += "; some facts are stale"
+        self._unwritten.append(
+            (
+                "facts_changed",
+                summary,
+                {
+                    "customer_id": self._customer_id,
+                    "previous_customer_id": change.previous_customer_id,
+                    "snapshot_hash": snapshot.snapshot_hash,
+                    "flags": flags,
+                    "stale": snapshot.stale,
+                    "policy_version": snapshot.policy_version,
+                },
+            )
+        )
+        owner = snapshot.account_owner
+        if not self._owner_assigned and owner is not None and owner.id != self._owner_id:
+            # The Case API already wrote the case's `owner_id`; alert the new owner.
+            self._owner_id, self._owner_name = owner.id, owner.display_name
+            if any(s.kind in _SILENCE for s in self._steps):
+                self._restart_silence()
+            channels = await self._notify(
+                f"{owner.display_name}: {self._customer_name}'s case was linked to your "
+                f"account ({_money(self._amount_due, self._currency)} due, invoice "
+                f"{self._start.event.invoice_id}). Recovery is {self._mode}. "
+                f"Case {self._start.case_id}."
+            )
+            self._unwritten.append(
+                (
+                    "owner_alerted",
+                    f"{owner.display_name} alerted by {_join(channels)}: the case is now "
+                    f"under their account",
+                    {"channels": channels, "owner_id": owner.id},
+                )
+            )
         await self._assess(snapshot)
 
     async def _handle(self, event: DomainEvent) -> None:

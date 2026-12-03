@@ -149,6 +149,24 @@ def _provisional(session: Session, record: SourceRecord) -> tuple[Customer, Unma
     return customer, unmatched
 
 
+def match_existing(
+    session: Session, record: SourceRecord
+) -> tuple[Customer | None, api_models.EventResultMatchedBy | None]:
+    """The customer `record` already resolves to (identity, then mapping rules), and how.
+
+    Reads only: nothing is linked or created, so a CSV dry run can use it.
+    """
+    identity = find_identity(session, record.source, record.id_type, record.external_id)
+    if identity is not None:
+        customer = session.get(Customer, identity.customer_id)
+        assert customer is not None
+        return customer, api_models.EventResultMatchedBy.identity
+    customer = _by_mapping_rule(session, record)
+    if customer is not None:
+        return customer, api_models.EventResultMatchedBy.mapping_rule
+    return None, None
+
+
 def resolve_customer(session: Session, record: SourceRecord) -> Match:
     """Match `record` to a customer: identity, then mapping rules, else provisional.
 
@@ -158,16 +176,11 @@ def resolve_customer(session: Session, record: SourceRecord) -> Match:
     lock_key = f"{TENANT_ID}:{record.source}:{record.id_type}:{record.external_id}"
     session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
 
-    identity = find_identity(session, record.source, record.id_type, record.external_id)
-    if identity is not None:
-        customer = session.get(Customer, identity.customer_id)
-        assert customer is not None
-        return Match(customer, api_models.EventResultMatchedBy.identity)
-
-    customer = _by_mapping_rule(session, record)
-    if customer is not None:
-        _link(session, record, customer.id, "rule")
-        return Match(customer, api_models.EventResultMatchedBy.mapping_rule)
+    customer, matched_by = match_existing(session, record)
+    if customer is not None and matched_by is not None:
+        if matched_by == api_models.EventResultMatchedBy.mapping_rule:
+            _link(session, record, customer.id, "rule")
+        return Match(customer, matched_by)
 
     customer, unmatched = _provisional(session, record)
     return Match(customer, api_models.EventResultMatchedBy.provisional, unmatched)

@@ -16,6 +16,7 @@ from .models import (
     IngestBatch,
     PolicyVersion,
     Recommendation,
+    UnmatchedRecord,
 )
 
 
@@ -151,6 +152,25 @@ def batch_model(row: IngestBatch) -> api_models.Batch:
             "created_by": row.created_by,
             "created_at": row.created_at,
             "committed_at": row.committed_at,
+        }
+    )
+
+
+def unmatched_model(row: UnmatchedRecord) -> api_models.UnmatchedRecord:
+    return api_models.UnmatchedRecord.model_validate(
+        {
+            "id": row.id,
+            "source": row.source,
+            "record_kind": row.record_kind,
+            "candidate_keys": {k: str(v) for k, v in (row.candidate_keys or {}).items()},
+            "summary": row.summary,
+            "case_id": row.case_id,
+            "status": row.status,
+            "linked_customer_id": row.linked_customer_id,
+            "resolved_by": row.resolved_by,
+            "batch_id": row.batch_id,
+            "created_at": row.created_at,
+            "resolved_at": row.resolved_at,
         }
     )
 

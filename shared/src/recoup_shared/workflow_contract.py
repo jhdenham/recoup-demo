@@ -24,6 +24,11 @@ EVENT_SIGNAL = "event"
 # reads the snapshot again. Sent after the ingest commits, so the facts are there to read.
 FACTS_CHANGED_SIGNAL = "facts_changed"
 
+# Signal: the case moved to another customer (`ContextChanged`), e.g. someone linked the
+# unmatched payment that opened it under a provisional customer. The workflow reads the
+# new customer's snapshot from then on.
+CONTEXT_CHANGED_SIGNAL = "context_changed"
+
 # Update: a person's action on the case (`ApplyActionInput`), with a validator. Returns an
 # `ActionResult`-shaped object: the workflow's mode, access stage and next step afterwards.
 APPLY_ACTION_UPDATE = "apply_action"
@@ -75,3 +80,16 @@ class FactsChanged(BaseModel):
     customer_id: str
     batch_id: str
     fact_ids: list[str] = []
+
+
+class ContextChanged(BaseModel):
+    """The `context_changed` signal's argument: the case now belongs to `customer_id`.
+
+    The workflow keeps its pinned policy decision (mode, schedule); it reads the new
+    customer's snapshot, takes their account owner unless an `assign_owner` already set
+    one, and notes the change on the timeline.
+    """
+
+    customer_id: str
+    previous_customer_id: str
+    reason: str | None = None

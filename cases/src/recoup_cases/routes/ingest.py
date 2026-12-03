@@ -42,7 +42,15 @@ from ..case_flags import refresh_case_flags
 from ..db import TENANT_ID, SessionDep
 from ..ids import new_id
 from ..matching import find_identity
-from ..models import Case, Customer, CustomerFact, CustomerIdentity, IngestBatch, UnmatchedRecord
+from ..models import (
+    Case,
+    Customer,
+    CustomerFact,
+    CustomerIdentity,
+    IngestBatch,
+    UnmatchedRecord,
+    User,
+)
 from ..problems import request_id_of
 from ..serialize import batch_model
 from ..temporal import TemporalUnavailable, signal_facts_changed
@@ -97,20 +105,20 @@ class Tally:
             ids.append(fact_id)
 
 
-def _validation_error(exc: ValidationError, prefix: str = "") -> RowError:
+def validation_error(exc: ValidationError, prefix: str = "") -> RowError:
     first = exc.errors()[0]
     loc = ".".join(str(p) for p in first["loc"])
     field = f"{prefix}.{loc}" if prefix and loc else (prefix or loc or "record")
     return RowError(field, first["msg"])
 
 
-def _lock(session: Session, *parts: str) -> None:
+def lock_key(session: Session, *parts: str) -> None:
     """Serialize concurrent writers of the same outside ID (as customer matching does)."""
     key = ":".join((TENANT_ID, *parts))
     session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
 
-def _live(session: Session, customer: Customer | None) -> Customer | None:
+def live_customer(session: Session, customer: Customer | None) -> Customer | None:
     """Follow merges, so data for a merged-away customer lands on the survivor."""
     seen = set()
     while customer is not None and customer.merged_into_id and customer.id not in seen:
@@ -119,7 +127,7 @@ def _live(session: Session, customer: Customer | None) -> Customer | None:
     return customer
 
 
-def _target(
+def target_customer(
     session: Session, customer_id: str | None, match: Any | None
 ) -> tuple[Customer | None, dict[str, str]]:
     """The customer a record names, and the keys it named them by (for the unmatched queue)."""
@@ -127,16 +135,16 @@ def _target(
         customer = session.get(Customer, customer_id)
         if customer is not None and customer.tenant_id != TENANT_ID:
             customer = None
-        return _live(session, customer), {"customer_id": customer_id}
+        return live_customer(session, customer), {"customer_id": customer_id}
     if match is not None:
         source, id_type = match.source.value, match.id_type.value
         identity = find_identity(session, source, id_type, match.external_id)
         customer = session.get(Customer, identity.customer_id) if identity else None
-        return _live(session, customer), {f"{source}_{id_type}_id": match.external_id}
+        return live_customer(session, customer), {f"{source}_{id_type}_id": match.external_id}
     raise RowError("customer_id", "Name the customer by customer_id or match")
 
 
-def _unmatched(
+def add_unmatched(
     session: Session,
     *,
     source: str,
@@ -144,7 +152,7 @@ def _unmatched(
     keys: dict[str, str],
     summary: str,
     record: dict[str, Any],
-    batch_id: str,
+    batch_id: str | None,
 ) -> None:
     session.add(
         UnmatchedRecord(
@@ -162,17 +170,18 @@ def _unmatched(
     )
 
 
-def _link_identity(
+def link_identity(
     session: Session,
     customer: Customer,
     source: str,
     id_type: str,
     external_id: str,
-    batch_id: str,
+    batch_id: str | None,
     field: str,
+    linked_by: str = "import",
 ) -> None:
     """Attach an outside ID to `customer`. A no-op if it's already theirs."""
-    _lock(session, source, id_type, external_id)
+    lock_key(session, source, id_type, external_id)
     existing = find_identity(session, source, id_type, external_id)
     if existing is not None:
         if existing.customer_id != customer.id:
@@ -190,11 +199,18 @@ def _link_identity(
             source=source,
             id_type=id_type,
             external_id=external_id,
-            linked_by="import",
+            linked_by=linked_by,
             batch_id=batch_id,
         )
     )
     session.flush()
+
+
+def owner_by_email(session: Session, email: str) -> User | None:
+    """The user a roster's `account_owner_email` names (case-insensitive), if any."""
+    return session.scalar(
+        select(User).where(User.tenant_id == TENANT_ID, func.lower(User.email) == email.lower())
+    )
 
 
 def _ingest(
@@ -204,7 +220,7 @@ def _ingest(
     user: Principal,
     session: Session,
     rows: Iterable[tuple[int, dict[str, Any]]],
-    handle: Callable[[Session, int, dict[str, Any], str, Tally], None],
+    handle: Callable[[Session, int, dict[str, Any], str | None, Tally], None],
 ) -> JSONResponse:
     """The shared shape of an ingest call: claim the key, run each row in a savepoint,
     store the batch, refresh affected cases, commit, then signal their workflows."""
@@ -248,10 +264,10 @@ def _ingest(
             tally.error(index, exc.field, exc.message)
         except ValidationError as exc:
             savepoint.rollback()
-            err = _validation_error(exc)
+            err = validation_error(exc)
             tally.error(index, err.field, err.message)
 
-    to_signal = _refresh_open_cases(session, tally, batch.id)
+    to_signal = refresh_open_cases(session, tally, batch.id)
 
     batch.status = "committed"
     batch.rows_in = rows_in
@@ -281,11 +297,11 @@ def _ingest(
     idempotency.finish(session, claim, 200, result)
     session.commit()
 
-    _signal(request, to_signal)
+    signal_facts_changed_all(request, to_signal)
     return JSONResponse(result)
 
 
-def _refresh_open_cases(
+def refresh_open_cases(
     session: Session, tally: Tally, batch_id: str
 ) -> list[tuple[str, FactsChanged]]:
     """Recompute flags on the open cases of every changed customer; return what to signal."""
@@ -319,7 +335,7 @@ def _refresh_open_cases(
     return out
 
 
-def _signal(request: Request, targets: list[tuple[str, FactsChanged]]) -> None:
+def signal_facts_changed_all(request: Request, targets: list[tuple[str, FactsChanged]]) -> None:
     client = getattr(request.app.state, "temporal", None)
     for workflow_id, payload in targets:
         try:
@@ -333,16 +349,22 @@ def _signal(request: Request, targets: list[tuple[str, FactsChanged]]) -> None:
 
 def _customer_row(
     source: str,
-) -> Callable[[Session, int, dict[str, Any], str, Tally], None]:
+) -> Callable[[Session, int, dict[str, Any], str | None, Tally], None]:
     # The record's own ID: a CRM's is an account, anything else's a customer.
     id_type = "account" if source == "crm" else "customer"
 
-    def handle(session: Session, index: int, raw: dict[str, Any], batch_id: str, t: Tally) -> None:
+    def handle(
+        session: Session, index: int, raw: dict[str, Any], batch_id: str | None, t: Tally
+    ) -> None:
         rec = api_models.IngestCustomer.model_validate(raw)
-        _lock(session, source, id_type, rec.external_id)
+        lock_key(session, source, id_type, rec.external_id)
         identity = find_identity(session, source, id_type, rec.external_id)
         now = datetime.now(UTC)
-        customer = _live(session, session.get(Customer, identity.customer_id)) if identity else None
+        customer = (
+            live_customer(session, session.get(Customer, identity.customer_id))
+            if identity
+            else None
+        )
         if customer is None:
             customer = Customer(
                 id=new_id("cus", now),
@@ -356,7 +378,7 @@ def _customer_row(
             )
             session.add(customer)
             session.flush()
-            _link_identity(
+            link_identity(
                 session, customer, source, id_type, rec.external_id, batch_id, "external_id"
             )
             t.changed_customer(customer.id)
@@ -369,7 +391,7 @@ def _customer_row(
             if segment_changed:  # the segment picks the policy terms the flags use
                 t.changed_customer(customer.id)
         for i, extra in enumerate(rec.identities or []):
-            _link_identity(
+            link_identity(
                 session,
                 customer,
                 extra.source.value,
@@ -379,13 +401,17 @@ def _customer_row(
                 f"identities.{i}",
             )
         if rec.account_owner_email:
-            # Users have no email in this prototype, so an owner can't be matched by one.
-            t.error(
-                index,
-                "account_owner_email",
-                "Owners can't be matched by email yet; owner left unchanged",
-                counts=False,
-            )
+            owner = owner_by_email(session, str(rec.account_owner_email))
+            if owner is None:
+                t.error(
+                    index,
+                    "account_owner_email",
+                    f"No user with email {rec.account_owner_email}; owner left unchanged",
+                    counts=False,
+                )
+            elif customer.account_owner_id != owner.id:
+                customer.account_owner_id = owner.id
+                customer.updated_at = now
         t.matched += 1
 
     return handle
@@ -409,13 +435,15 @@ def ingest_customers(
 # ───────────────────────────── Identities ─────────────────────────────
 
 
-def _identity_row(
-    session: Session, index: int, raw: dict[str, Any], batch_id: str, t: Tally
+def identity_row(
+    session: Session, index: int, raw: dict[str, Any], batch_id: str | None, t: Tally
 ) -> None:
     rec = api_models.IngestIdentity.model_validate(raw)
-    customer, keys = _target(session, rec.customer_id.root if rec.customer_id else None, rec.match)
+    customer, keys = target_customer(
+        session, rec.customer_id.root if rec.customer_id else None, rec.match
+    )
     if customer is None:
-        _unmatched(
+        add_unmatched(
             session,
             source=rec.source.value,
             kind="identity",
@@ -427,7 +455,7 @@ def _identity_row(
         )
         t.unmatched += 1
         return
-    _link_identity(
+    link_identity(
         session,
         customer,
         rec.source.value,
@@ -444,7 +472,7 @@ def ingest_identities(
     body: RecordsBody, request: Request, user: CurrentUser, session: SessionDep
 ) -> JSONResponse:
     return _ingest(
-        "identities", body, request, user, session, enumerate(body.records), _identity_row
+        "identities", body, request, user, session, enumerate(body.records), identity_row
     )
 
 
@@ -457,17 +485,54 @@ def fact_value(fact_type: str, value: Any) -> dict[str, Any]:
     try:
         parsed = model.model_validate(value)
     except ValidationError as exc:
-        raise _validation_error(exc, "value") from exc
+        raise validation_error(exc, "value") from exc
     return parsed.model_dump(mode="json", exclude_none=True)
 
 
-def _fact_row(session: Session, index: int, raw: dict[str, Any], batch_id: str, t: Tally) -> None:
+def store_fact(
+    session: Session,
+    *,
+    customer_id: str,
+    fact_type: str,
+    as_of: datetime,
+    value: dict[str, Any],
+    source: str,
+    source_ref: str,
+    batch_id: str | None,
+    schema_version: int = 1,
+) -> str | None:
+    """Append a fact. Returns its ID, or None if (`source`, `source_ref`) is already stored."""
+    return session.execute(
+        insert(CustomerFact)
+        .values(
+            id=new_id("fct", as_of),
+            tenant_id=TENANT_ID,
+            customer_id=customer_id,
+            fact_type=fact_type,
+            schema_version=schema_version,
+            as_of=as_of,
+            value=value,
+            source=source,
+            source_ref=source_ref,
+            batch_id=batch_id,
+            recorded_at=datetime.now(UTC),
+        )
+        .on_conflict_do_nothing(index_elements=["tenant_id", "source", "source_ref"])
+        .returning(CustomerFact.id)
+    ).scalar_one_or_none()
+
+
+def fact_row(
+    session: Session, index: int, raw: dict[str, Any], batch_id: str | None, t: Tally
+) -> None:
     rec = api_models.IngestFact.model_validate(raw)
     # The contract's `value` is a loose union, so check it against its own type's model.
     value = fact_value(rec.fact_type.value, raw["value"])
-    customer, keys = _target(session, rec.customer_id.root if rec.customer_id else None, rec.match)
+    customer, keys = target_customer(
+        session, rec.customer_id.root if rec.customer_id else None, rec.match
+    )
     if customer is None:
-        _unmatched(
+        add_unmatched(
             session,
             source=rec.source.value,
             kind="fact",
@@ -479,24 +544,17 @@ def _fact_row(session: Session, index: int, raw: dict[str, Any], batch_id: str, 
         )
         t.unmatched += 1
         return
-    inserted = session.execute(
-        insert(CustomerFact)
-        .values(
-            id=new_id("fct", rec.as_of),
-            tenant_id=TENANT_ID,
-            customer_id=customer.id,
-            fact_type=rec.fact_type.value,
-            schema_version=rec.schema_version or 1,
-            as_of=rec.as_of,
-            value=value,
-            source=rec.source.value,
-            source_ref=rec.source_ref,
-            batch_id=batch_id,
-            recorded_at=datetime.now(UTC),
-        )
-        .on_conflict_do_nothing(index_elements=["tenant_id", "source", "source_ref"])
-        .returning(CustomerFact.id)
-    ).scalar_one_or_none()
+    inserted = store_fact(
+        session,
+        customer_id=customer.id,
+        fact_type=rec.fact_type.value,
+        schema_version=rec.schema_version or 1,
+        as_of=rec.as_of,
+        value=value,
+        source=rec.source.value,
+        source_ref=rec.source_ref,
+        batch_id=batch_id,
+    )
     if inserted is not None:  # a replay of a stored fact changes nothing
         t.changed_customer(customer.id, inserted)
     t.matched += 1
@@ -506,4 +564,4 @@ def _fact_row(session: Session, index: int, raw: dict[str, Any], batch_id: str, 
 def ingest_facts(
     body: RecordsBody, request: Request, user: CurrentUser, session: SessionDep
 ) -> JSONResponse:
-    return _ingest("facts", body, request, user, session, enumerate(body.records), _fact_row)
+    return _ingest("facts", body, request, user, session, enumerate(body.records), fact_row)

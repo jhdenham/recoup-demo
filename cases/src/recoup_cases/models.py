@@ -49,6 +49,8 @@ class User(Base):
     tenant_id: Mapped[str] = _tenant()
     persona: Mapped[str | None] = mapped_column(String(40))  # null: no dev token
     display_name: Mapped[str] = mapped_column(String(200))
+    # How a roster names an account owner (`account_owner_email`); matched case-insensitively.
+    email: Mapped[str | None] = mapped_column(String(320))
     role: Mapped[str] = mapped_column(String(40))
     scopes: Mapped[list[str]] = mapped_column(Json, default=list)
     owner_scoped: Mapped[bool] = mapped_column(Boolean, default=False)

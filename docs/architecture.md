@@ -114,6 +114,9 @@ sequenceDiagram
 5. **New facts.** When an ingest touches the customer of an open case, the Case API
    sends the `facts_changed` signal. The workflow re-reads the snapshot and records
    the changed flags on the timeline.
+   When someone links the unmatched payment that opened a case under a provisional
+   customer, the Case API moves the case to the linked customer and sends
+   `context_changed`; the workflow reads that customer's snapshot from then on.
 6. **Resolution.** A `payment_succeeded` event resolves the case as recovered,
    restores access and cancels pending timers. Other terminal states are
    written off and canceled.
@@ -153,7 +156,7 @@ stateDiagram-v2
 | Workflow | `RecoveryWorkflow`, one per failed invoice, on task queue `recovery`. |
 | Workflow ID | `recovery-{provider}-{invoice_id}`, derived from the case's natural key so it never needs assigning. |
 | Start | Signal-with-start from the Case API, so "create if missing, otherwise deliver the event" is one call. |
-| Signals | `event` (later provider events, deduplicated by event ID) and `facts_changed`. |
+| Signals | `event` (later provider events, deduplicated by event ID), `facts_changed`, and `context_changed` (someone linked the case's unmatched payment, so it now belongs to another customer). |
 | Update | `apply_action` with a validator. Each `action_id` applies once; a duplicate gets the first result. |
 | Query | `get_status`: mode, access stage, next step and when, attempts, owner. The Case API adds it to the case read. |
 | Timers | Policy days after the failure. `DEMO_DAY_SECONDS` compresses a day (10 makes "7 days" 70 seconds). It's read by an activity, so replay never depends on the worker's environment. |

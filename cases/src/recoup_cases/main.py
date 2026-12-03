@@ -15,11 +15,13 @@ from .routes import (
     customers,
     events,
     ingest,
+    ingest_csv,
     internal,
     llm_calls,
     me,
     policies,
     recommendations,
+    unmatched,
 )
 from .stubs import load_spec, register_stub_routes
 from .temporal import connect_temporal
@@ -52,6 +54,8 @@ for module in (
     policies,
     events,
     ingest,
+    ingest_csv,
+    unmatched,
     internal,
     llm_calls,
     audit,

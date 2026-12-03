@@ -13,6 +13,7 @@ PERSONAS: dict[str, dict[str, Any]] = {
     "owner": {
         "id": "usr_owner_dana",
         "display_name": "Dana Ortiz",
+        "email": "dana@example.com",
         "role": "account_owner",
         "scopes": ["cases:read", "cases:act", "customers:read", "metrics:read"],
         "owner_scoped": True,
@@ -20,6 +21,7 @@ PERSONAS: dict[str, dict[str, Any]] = {
     "support": {
         "id": "usr_support_priya",
         "display_name": "Priya Shah",
+        "email": "priya@example.com",
         "role": "support_agent",
         "scopes": [
             "cases:read",
@@ -34,6 +36,7 @@ PERSONAS: dict[str, dict[str, Any]] = {
     "finance": {
         "id": "usr_finance_lee",
         "display_name": "Lee Chen",
+        "email": "lee@example.com",
         "role": "finance",
         "scopes": [
             "cases:read",
@@ -49,6 +52,7 @@ PERSONAS: dict[str, dict[str, Any]] = {
     "admin": {
         "id": "usr_admin_sam",
         "display_name": "Sam Rivera",
+        "email": "sam@example.com",
         "role": "admin",
         "scopes": [
             "cases:read",
@@ -101,6 +105,7 @@ OTHER_USERS: list[dict[str, Any]] = [
     {
         "id": "usr_owner_marco",
         "display_name": "Marco Bianchi",
+        "email": "marco@example.com",
         "role": "account_owner",
         "scopes": [],
         "owner_scoped": True,
@@ -412,6 +417,56 @@ MAPPING_RULES: list[dict[str, Any]] = [
         "active": True,
     },
 ]
+
+
+# ── Unmatched queue (the mock's `unmatched`, less the roster row the sample CSV adds) ──
+def unmatched_records(now: datetime) -> list[dict[str, Any]]:
+    """Open unmatched records. `case_invoice` names the seeded case a record opened."""
+    acme_at = now - timedelta(days=0.8)
+    ticket_at = now - timedelta(days=1.5)
+    return [
+        {
+            "case_invoice": "in_1QXi44AcLb00zz",
+            "source": "stripe",
+            "record_kind": "event",
+            "candidate_keys": {
+                "stripe_customer_id": "cus_Qx99ZzUnknown",
+                "email_domain": "acme-labs.io",
+            },
+            "summary": "Stripe invoice.payment_failed for $480.00",
+            "payload": {
+                "provider": "stripe",
+                "type": "payment_failed",
+                "invoice_id": "in_1QXi44AcLb00zz",
+                "provider_customer_id": "cus_Qx99ZzUnknown",
+                "amount_due": 48_000,
+                "currency": "usd",
+                "metadata": {"email_domain": "acme-labs.io"},
+            },
+            "created_at": acme_at,
+        },
+        {
+            "case_invoice": None,
+            "source": "zendesk",
+            "record_kind": "fact",
+            "candidate_keys": {"zendesk_org_id": "zd_org_88123"},
+            "summary": "Billing ticket opened (category: billing_complaint)",
+            "payload": {
+                "match": {"source": "zendesk", "id_type": "org", "external_id": "zd_org_88123"},
+                "fact_type": "support",
+                "schema_version": 1,
+                "as_of": ticket_at.isoformat(),
+                "value": {
+                    "open_billing_ticket": True,
+                    "category": "billing_complaint",
+                    "opened_at": ticket_at.isoformat(),
+                },
+                "source": "zendesk",
+                "source_ref": "zd_ticket_48390",
+            },
+            "created_at": ticket_at,
+        },
+    ]
 
 
 # ── Cases (the mock's `caseSeeds`) ──

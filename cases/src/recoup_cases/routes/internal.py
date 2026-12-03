@@ -18,6 +18,7 @@ from ..problems import ProblemError, request_id_of
 from ..serialize import case_model
 from ..snapshot import build_snapshot
 from ..timeline import append, workflow_actor
+from .ingest import live_customer
 
 router = APIRouter(dependencies=[Depends(authorize)])
 
@@ -45,6 +46,8 @@ def get_customer_snapshot(
 ) -> api_models.CustomerSnapshot:
     """`policy_version` is the case's pinned version, whose thresholds derive the flags."""
     customer = get_customer_or_404(session, user, customer_id)
+    # A customer merged away (a linked provisional one) answers with the survivor's data.
+    customer = live_customer(session, customer) or customer
     return build_snapshot(session, customer, as_of, policy_version)
 
 

@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from recoup_shared.settings import Settings
@@ -36,7 +36,15 @@ def create_schema(engine: Engine | None = None) -> None:
     """Create any missing tables. Safe to call on every startup."""
     from . import models  # noqa: F401  (registers the tables on Base.metadata)
 
-    Base.metadata.create_all(engine or get_engine())
+    engine = engine or get_engine()
+    Base.metadata.create_all(engine)
+    # No migrations in the prototype: columns added after a table was first created.
+    with engine.begin() as conn:
+        for statement in _ADDED_COLUMNS:
+            conn.execute(text(statement))
+
+
+_ADDED_COLUMNS = ("ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(320)",)
 
 
 @lru_cache

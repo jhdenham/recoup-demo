@@ -28,6 +28,7 @@ from .models import (
     CustomerIdentity,
     MappingRule,
     PolicyVersion,
+    UnmatchedRecord,
     User,
 )
 from .problems import new_request_id
@@ -261,6 +262,46 @@ def _seed_mapping_rules(session: Session) -> None:
             session.add(MappingRule(id=new_id("mpr"), tenant_id=TENANT_ID, **rule))
 
 
+def _seed_unmatched(session: Session, now: datetime) -> None:
+    """Open unmatched records, as in the mock. Skips any already there (by source and
+    summary), and any whose seeded case is missing."""
+    for rec in data.unmatched_records(now):
+        exists = session.scalar(
+            select(UnmatchedRecord.id).where(
+                UnmatchedRecord.tenant_id == TENANT_ID,
+                UnmatchedRecord.source == rec["source"],
+                UnmatchedRecord.summary == rec["summary"],
+            )
+        )
+        if exists:
+            continue
+        case_id = None
+        if rec["case_invoice"]:
+            case_id = session.scalar(
+                select(Case.id).where(
+                    Case.tenant_id == TENANT_ID,
+                    Case.provider == "stripe",
+                    Case.invoice_id == rec["case_invoice"],
+                )
+            )
+            if case_id is None:
+                continue
+        session.add(
+            UnmatchedRecord(
+                id=new_id("unm", rec["created_at"]),
+                tenant_id=TENANT_ID,
+                source=api_models.Source(rec["source"]).value,
+                record_kind=rec["record_kind"],
+                candidate_keys=rec["candidate_keys"],
+                summary=rec["summary"],
+                payload=rec["payload"],
+                case_id=case_id,
+                status="open",
+                created_at=rec["created_at"],
+            )
+        )
+
+
 def seed(engine: Engine | None = None, now: datetime | None = None) -> dict[str, int]:
     """Create tables and load the seed data. Returns row counts per seeded table."""
     engine = engine or get_engine()
@@ -272,6 +313,7 @@ def seed(engine: Engine | None = None, now: datetime | None = None) -> dict[str,
         customers = _seed_customers(session, now)
         _seed_mapping_rules(session)
         _seed_cases(session, customers, now)
+        _seed_unmatched(session, now)
         _seed_audit(session)
     with session_factory(engine)() as session:
         return {
@@ -285,6 +327,7 @@ def seed(engine: Engine | None = None, now: datetime | None = None) -> dict[str,
                 MappingRule,
                 Case,
                 CaseTimelineEntry,
+                UnmatchedRecord,
                 AuditEvent,
             )
         }

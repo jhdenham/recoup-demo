@@ -133,7 +133,8 @@ too, and so is the advisory assessment: a recommendation from the snapshot (rule
 behind the worker's adapter layer when `LLM_PROVIDER` and a key are set) that an owner accepts
 or overrides.
 
-Still in progress: CSV import with the unmatched queue, policy drafts and publishing, and
+CSV roster import (dry run, then commit) and the unmatched queue, where a person links a
+record to a customer, are built too. Still in progress: policy drafts and publishing, and
 outbound case webhooks. Contract operations not yet
 built return stubbed or `501` responses (see each operation's `x-status` in `openapi.yaml`).
 

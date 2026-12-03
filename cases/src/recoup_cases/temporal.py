@@ -25,6 +25,7 @@ from recoup_shared.api_models import DomainEvent
 from recoup_shared.settings import Settings
 from recoup_shared.workflow_contract import (
     APPLY_ACTION_UPDATE,
+    CONTEXT_CHANGED_SIGNAL,
     DEFAULT_REJECTION_CODE,
     EVENT_SIGNAL,
     FACTS_CHANGED_SIGNAL,
@@ -32,6 +33,7 @@ from recoup_shared.workflow_contract import (
     TASK_QUEUE,
     WORKFLOW_TYPE,
     ApplyActionInput,
+    ContextChanged,
     FactsChanged,
     RecoveryStart,
 )
@@ -109,23 +111,16 @@ async def signal_with_start(
     return True
 
 
-async def signal_facts_changed(
-    client: Client | None, workflow_id: str, payload: FactsChanged
+async def _signal_running(
+    client: Client | None, workflow_id: str, signal: str, payload: dict[str, Any]
 ) -> bool:
-    """Tell a running case workflow its customer's facts changed.
-
-    Returns False if the workflow isn't running (nothing to tell). Raises
-    `TemporalUnavailable` if Temporal can't be reached.
-    """
+    """Signal a running workflow. Returns False if it isn't running (nothing to tell).
+    Raises `TemporalUnavailable` if Temporal can't be reached."""
     client = _require(client)
     timeout = Settings().temporal_timeout_seconds
     handle = client.get_workflow_handle(workflow_id)
     try:
-        await handle.signal(
-            FACTS_CHANGED_SIGNAL,
-            payload.model_dump(mode="json"),
-            rpc_timeout=timedelta(seconds=timeout),
-        )
+        await handle.signal(signal, payload, rpc_timeout=timedelta(seconds=timeout))
     except RPCError as exc:
         if exc.status == RPCStatusCode.NOT_FOUND:
             return False
@@ -133,6 +128,24 @@ async def signal_facts_changed(
     except Exception as exc:
         raise TemporalUnavailable(f"{type(exc).__name__}: {exc}") from exc
     return True
+
+
+async def signal_facts_changed(
+    client: Client | None, workflow_id: str, payload: FactsChanged
+) -> bool:
+    """Tell a running case workflow its customer's facts changed."""
+    return await _signal_running(
+        client, workflow_id, FACTS_CHANGED_SIGNAL, payload.model_dump(mode="json")
+    )
+
+
+async def signal_context_changed(
+    client: Client | None, workflow_id: str, payload: ContextChanged
+) -> bool:
+    """Tell a running case workflow its case now belongs to another customer."""
+    return await _signal_running(
+        client, workflow_id, CONTEXT_CHANGED_SIGNAL, payload.model_dump(mode="json")
+    )
 
 
 def _rejection(error: BaseException | None) -> ActionRejected:
