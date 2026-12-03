@@ -93,6 +93,8 @@ uv run demo/webhooks.py reset
       `uv run demo/webhooks.py close-ticket`. Otherwise every new Northwind case starts
       "held for a billing ticket", and Dana isn't alerted.
 - [ ] The console is signed in as Dana Ortiz.
+- [ ] Remember the order: promise → kill/restart the worker → **wait for the promise timer**
+      → ingest → pay straight away.
 
 ## 5. The live story
 
@@ -147,11 +149,16 @@ Promise to pay:
   "Promise to pay … passed unpaid: switched from suspended to managed and charging now",
   then the fake provider declines the charge. Point: state and timers live in Temporal, not
   in the worker.
-- If you pay (step 7) before the timer fires, the case resolves while still suspended.
-  Either order resolves correctly.
+- **Wait for the timer to fire before step 6.** Step 6 opens a billing ticket, and a
+  promise timer that fires while a ticket is open still switches to managed and charges
+  (RECO-27), which contradicts the policy you just described. Once the case is in managed
+  mode, the next retry charge is due about 70s later, so do steps 6 and 7 together, within
+  a minute.
 
-**6. New data arrives (the data pipeline).**
+**6. New data arrives (the data pipeline). Only after the promise timer has fired.**
 `uv run demo/webhooks.py ingest-usage`, then `uv run demo/webhooks.py ingest-ticket`
+(if you're short on time, skip `ingest-ticket` on the live case: `ingest-usage` already
+shows the hash and the reassessment)
 - Each prints the snapshot hash before and after, the flags and the staleness. The ticket
   adds `open_billing_ticket` (category, date and link only; ticket text is never sent).
 - Case timeline: "Customer facts changed …; flags now …", then a new "Recommendation …" with
@@ -164,7 +171,7 @@ Promise to pay:
   suggestion is labeled **Rules**, with "Usage data is 6 days old … so this uses rules
   only." Switch back to Dana.
 
-**7. The customer pays.**
+**7. The customer pays. Straight after step 6.**
 `uv run demo/webhooks.py payment-succeeded`
 - The case becomes **Resolved · Recovered**, access Full; the workflow completes (Temporal
   list: Completed).
